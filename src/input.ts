@@ -60,9 +60,8 @@ export interface GestureSettings {
    */
   stylusDetect: 'auto' | 'thin';
   /**
-   * Respite-style input: a single touch is a tool (like a pen) instead of
-   * navigation. For styluses the OS reports as fingers (e.g. Lenovo Tab Pen
-   * Plus on the Idea Tab Pro). Two fingers still pinch / pan / undo.
+   * A single touch is a tool (like a pen) instead of navigation. For
+   * styluses the OS reports as fingers. Two fingers still pinch / pan / undo.
    */
   touchAsPen: boolean;
 }
@@ -164,7 +163,7 @@ export class Gestures {
   /** Only events that start on the drawing surface are gestures; floating UI keeps its own. */
   private isSurface(e: Event) {
     const t = e.target as HTMLElement | null;
-    return !!t && (t === this.el || t.tagName === 'CANVAS');
+    return !!t && (t === this.el || (t.tagName === 'CANVAS' && !t.classList.contains('viewgizmo')));
   }
 
   private down = (e: PointerEvent) => {

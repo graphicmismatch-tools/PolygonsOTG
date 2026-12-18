@@ -6,27 +6,35 @@ import { PRIMITIVES } from '../core/primitives';
 import { BRUSHES } from '../modes/sculpt';
 import { UVEditor } from '../modes/uvEditor';
 import { SceneObject } from '../core/scene';
-import { exportOBJ, exportSTL, exportGLB, importOBJ, importGLTF, importSTL, serializeProject } from '../io/formats';
+import { exportOBJ, exportSTL, exportGLB, exportCheck, importOBJ, importGLTF, importSTL, serializeProject } from '../io/formats';
 import { saveFile, openFile, readAsDataURL, isAndroidApp } from '../io/files';
 import { Axis } from '../modes/transform';
 import { V3 } from '../core/vec';
 import { Modifier } from '../core/modifiers';
 import { openInputTest } from './inputTest';
+import { WEIGHT_TOOLS } from '../modes/weightPaint';
+import * as rig from '../core/armature';
+import { UVLayoutOptions, defaultLayoutOptions, drawUVLayout, uvLayoutSVG, uvLayoutPNG, uvLayoutCheck } from '../io/uvLayout';
 import { colorPicker } from './colorPicker';
 import { PaintUI } from './paintUI';
 import { TextureEditor } from '../paint/textureEditor';
 import { encodePNG, decodeImage } from '../paint/imageStore';
 import { loadPerf, savePerf } from './perf';
+import { ViewGizmo } from '../render/viewGizmo';
 
 const MODES: { id: AppMode; label: string; icon: string }[] = [
   { id: 'object', label: 'Object', icon: 'modeObject' },
   { id: 'edit', label: 'Edit', icon: 'modeEdit' },
   { id: 'sculpt', label: 'Sculpt', icon: 'modeSculpt' },
   { id: 'uv', label: 'UV editing', icon: 'modeUV' },
+  { id: 'weight', label: 'Weight paint', icon: 'modeWeight' },
+  { id: 'pose', label: 'Pose', icon: 'modePose' },
   { id: 'paint', label: 'Texture paint', icon: 'modePaint' },
 ];
+/** Modes offered for armature objects. */
+const ARM_MODES: AppMode[] = ['object', 'edit', 'pose'];
 
-const MOD_NAMES: Record<string, string> = { mirror: 'Mirror', subsurf: 'Subdivision', remesh: 'Remesh', decimate: 'Decimate', array: 'Array', solidify: 'Solidify', deform: 'Simple deform', smooth: 'Smooth', wave: 'Wave' };
+const MOD_NAMES: Record<string, string> = { mirror: 'Mirror', subsurf: 'Subdivision', remesh: 'Remesh', decimate: 'Decimate', array: 'Array', solidify: 'Solidify', deform: 'Simple deform', smooth: 'Smooth', wave: 'Wave', armature: 'Armature' };
 
 const BRUSH_ICONS: Record<string, string> = {
   draw: 'brushDraw', clay: 'brushClay', inflate: 'brushInflate', smooth: 'brushSmooth',
@@ -50,6 +58,7 @@ export class UI {
   modalBar!: HTMLElement;
   editBar!: HTMLElement;
   statusEl!: HTMLElement;
+  timeline!: HTMLElement;
   uv!: UVEditor;
   app!: App;
   private panelScroll = 0;
@@ -74,13 +83,20 @@ export class UI {
     this.modalBar = h('div', { class: 'modalbar hidden' });
     this.editBar = h('div', { class: 'editbar' });
     this.statusEl = h('div', { class: 'status' });
+    this.timeline = h('div', { class: 'timeline hidden' });
     const workspace = h('div', { class: 'workspace' }, this.view3d, this.viewUV, this.viewPaint);
     const main = h('div', { class: 'main' }, this.rail, workspace, this.panel);
     this.root.append(this.topbar, main);
-    this.view3d.append(this.editBar, this.modalBar, this.statusEl, this.navWidget());
+    this.view3d.append(this.editBar, this.modalBar, this.timeline, this.statusEl, this.navWidget());
 
     this.app = new App(canvas, overlay, this.view3d, { antialias: loadPerf().antialias });
     this.uv = new UVEditor(uvCanvas, this.viewUV, this.app);
+    const app0 = this.app;
+    const viewGizmo = new ViewGizmo(app0.vp.cam, (dx, dy) => { app0.vp.cam.orbit(dx, dy); app0.redraw(); }, (v) => app0.animateView(v));
+    this.view3d.append(viewGizmo.el);
+    app0.afterOverlay = () => viewGizmo.draw();
+    const sizeGizmo = () => viewGizmo.resize(this.view3d.clientWidth < 520 ? 76 : 96, Math.min(window.devicePixelRatio || 1, 2.5));
+    sizeGizmo();
     this.app.uvRedraw = () => this.uv.redraw();
     this.tex = new TextureEditor(texCanvas, this.viewPaint, this.app);
     this.app.paintRedraw = () => this.tex.redraw();
@@ -93,14 +109,15 @@ export class UI {
 
     const app = this.app;
     app.on('mode', () => { this.renderAll(); });
-    app.on('change', () => { this.renderPanel(); this.renderStatus(); this.renderEditBar(); });
+    app.on('change', () => { this.renderPanel(); this.renderStatus(); this.renderEditBar(); this.renderTimeline(); });
     app.on('modal', () => this.renderModal());
     app.on('history', () => this.renderTop());
     app.on('status', () => this.renderStatus());
     let paintUI = 0;
     app.on('paint', () => { cancelAnimationFrame(paintUI); paintUI = requestAnimationFrame(() => { if (app.mode === 'paint') { this.renderRail(); this.renderEditBar(); this.renderPanel(); this.renderStatus(); } }); });
+    app.on('frame', () => this.renderTimeline());
 
-    const ro = new ResizeObserver(() => { app.resize(); this.uv.resize(); });
+    const ro = new ResizeObserver(() => { app.resize(); this.uv.resize(); sizeGizmo(); });
     ro.observe(this.view3d);
     ro.observe(this.viewUV);
     ro.observe(this.viewPaint);
@@ -152,6 +169,7 @@ export class UI {
     this.renderPanel();
     this.renderModal();
     this.renderStatus();
+    this.renderTimeline();
     requestAnimationFrame(() => { this.app.resize(); this.uv.resize(); this.tex.resize(); });
   }
 
@@ -160,7 +178,9 @@ export class UI {
     const app = this.app;
     clear(this.topbar);
     const menuBtn = h('button', { class: 'iconbtn', tip: 'Menu', onclick: () => this.mainMenu(menuBtn) }, icon('menu'));
-    const tabs = h('div', { class: 'tabs' }, MODES.map((m) => h('button', {
+    const isArm = !!app.active?.armature;
+    const modes = MODES.filter((m) => (isArm ? ARM_MODES.includes(m.id) : m.id !== 'pose'));
+    const tabs = h('div', { class: 'tabs' }, modes.map((m) => h('button', {
       class: `tab${app.mode === m.id ? ' active' : ''}`,
       tip: `${m.label} mode`,
       onclick: () => { app.setMode(m.id); if (m.id === 'paint' && app.mode === 'paint') this.paint.ensureTexture(); },
@@ -188,6 +208,7 @@ export class UI {
         { label: 'Wavefront OBJ', action: () => this.exportModel('obj') },
         { label: 'glTF binary (GLB)', action: () => this.exportModel('glb') },
         { label: 'STL (3D print)', action: () => this.exportModel('stl') },
+        { label: 'UV layout (texture guide)…', hint: 'PNG / SVG', action: () => this.uvLayoutDialog() },
         { label: 'Screenshot PNG', action: () => this.screenshot() },
       ] },
       { separator: true, label: '' },
@@ -258,21 +279,85 @@ export class UI {
     }
   }
 
-  private async exportModel(kind: 'obj' | 'glb' | 'stl') {
+  private async exportModel(kind: 'obj' | 'glb' | 'stl', checked = false) {
     const objs = this.exportTargets();
     if (!objs.length) { toast('Nothing to export'); return; }
     this.app.confirmModal();
+    if (!checked) {
+      const { warnings, notes } = exportCheck(kind, objs, this.app.scene);
+      if (warnings.length) {
+        const body = h('div', {},
+          h('ul', { class: 'warnlist' }, warnings.map((w) => h('li', {}, w)), notes.map((n) => h('li', { class: 'info' }, n))));
+        dialog(`Export ${kind.toUpperCase()}: check before saving`, body, [{ label: 'Cancel' }, { label: 'Export anyway', primary: true, action: () => this.exportModel(kind, true) }]);
+        return;
+      }
+      if (notes.length) toast(notes[0]);
+    }
     const name = objs.length === 1 ? objs[0].name : 'scene';
     try {
-      if (kind === 'obj') await saveFile(`${name}.obj`, 'text/plain', exportOBJ(objs));
-      else if (kind === 'stl') await saveFile(`${name}.stl`, 'model/stl', exportSTL(objs));
+      if (kind === 'obj') await saveFile(`${name}.obj`, 'text/plain', exportOBJ(objs, true, this.app.scene));
+      else if (kind === 'stl') await saveFile(`${name}.stl`, 'model/stl', exportSTL(objs, this.app.scene));
       else await saveFile(`${name}.glb`, 'model/gltf-binary', await exportGLB(objs, (o) => {
         const d = this.app.scene.imageOf(o);
         if (d) return this.app.painter.store.texture(d);
         return o.material.texture ? this.app.vp.getTexture(o.material.texture) : null;
-      }));
+      }, this.app.scene));
       if (!isAndroidApp()) toast(`Exported ${name}.${kind}`);
     } catch (e) { toast(`Export failed: ${(e as Error).message}`); }
+  }
+
+  /** Options dialog with a live preview for the UV layout image. */
+  private uvLayoutDialog() {
+    const app = this.app;
+    app.confirmModal();
+    const objs = (app.isEditLike && app.active ? [app.active] : this.exportTargets()).filter((o) => !o.armature && o.mesh.faces.length);
+    if (!objs.length) { toast('Select a mesh with faces'); return; }
+    let o: UVLayoutOptions = defaultLayoutOptions();
+    try { o = { ...o, ...JSON.parse(localStorage.getItem('polygons-otg-uvlayout') ?? '{}') }; } catch { /* ignore */ }
+    const preview = h('canvas', { class: 'uvl-preview' }) as HTMLCanvasElement;
+    const px = 260, dpr = Math.min(2, window.devicePixelRatio || 1);
+    preview.width = preview.height = Math.round(px * dpr);
+    const draw = () => drawUVLayout(preview.getContext('2d')!, objs, { ...o, lineWidth: o.lineWidth * Math.max(1, 1024 / o.size) * 0.6 }, preview.width);
+    const controls = h('div', {});
+    const seg = <T extends string | number>(label: string, opts: [T, string][], get: () => T, set: (v: T) => void) => {
+      const box = h('div', { class: 'seg' });
+      const paint = () => { clear(box); box.append(...opts.map(([v, l]) => h('button', { class: `segbtn${get() === v ? ' on' : ''}`, onclick: () => { set(v); paint(); draw(); } }, l))); };
+      paint();
+      return h('div', { class: 'row' }, h('span', { class: 'vlabel' }, label), box);
+    };
+    const check = (label: string, get: () => boolean, set: (v: boolean) => void) => h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: get(), onchange: (e: Event) => { set((e.target as HTMLInputElement).checked); draw(); } }), label);
+    const opacity = h('input', { type: 'range', min: '0', max: '1', step: '0.05', value: String(o.fillOpacity) }) as HTMLInputElement;
+    opacity.addEventListener('input', () => { o.fillOpacity = +opacity.value; draw(); });
+    controls.append(
+      seg('Size', [[512, '512'], [1024, '1K'], [2048, '2K'], [4096, '4K']], () => o.size, (v) => (o.size = v)),
+      seg('Format', [['png', 'PNG'], ['svg', 'SVG']], () => o.format, (v) => (o.format = v)),
+      seg('Back', [['transparent', 'None'], ['white', 'White'], ['black', 'Black']], () => o.background, (v) => (o.background = v)),
+      seg('Lines', [['#000000', 'Black'], ['#ffffff', 'White'], ['#7f7f7f', 'Grey']], () => o.lineColor, (v) => (o.lineColor = v)),
+      seg('Width', [[1, 'Thin'], [2, 'Normal'], [4, 'Bold']], () => o.lineWidth, (v) => (o.lineWidth = v)),
+      seg('Fill', [['none', 'None'], ['grey', 'Grey'], ['islands', 'Islands']], () => o.fill, (v) => (o.fill = v)),
+      h('div', { class: 'row' }, h('span', { class: 'vlabel' }, 'Opacity'), opacity),
+      check('Seams in red', () => o.seams, (v) => (o.seams = v)),
+      check('Grid and 0–1 border', () => o.grid, (v) => (o.grid = v)),
+    );
+    const { warnings, notes } = uvLayoutCheck(objs);
+    const checks = warnings.length || notes.length ? h('ul', { class: 'warnlist' }, warnings.map((w) => h('li', {}, w)), notes.map((n) => h('li', { class: 'info' }, n))) : null;
+    const body = h('div', { class: 'settings uvl' },
+      h('div', { class: 'uvl-top' }, preview, controls),
+      h('p', { class: 'note' }, 'The image is the 0–1 UV square (top = V 1), the same way the texture is mapped. Paint on a layer under it, then hide it.'),
+      checks);
+    draw();
+    const name = objs.length === 1 ? objs[0].name : 'scene';
+    dialog(`UV layout · ${objs.map((x) => x.name).join(', ')}`, body, [
+      { label: 'Cancel' },
+      { label: 'Export', primary: true, action: async () => {
+        try { localStorage.setItem('polygons-otg-uvlayout', JSON.stringify(o)); } catch { /* ignore */ }
+        try {
+          if (o.format === 'svg') await saveFile(`${name}_uv.svg`, 'image/svg+xml', uvLayoutSVG(objs, o));
+          else await saveFile(`${name}_uv.png`, 'image/png', await uvLayoutPNG(objs, o));
+          if (!isAndroidApp()) toast(`Exported ${name}_uv.${o.format}`);
+        } catch (e) { toast(`Export failed: ${(e as Error).message}`); }
+      } },
+    ]);
   }
 
   private async screenshot() {
@@ -315,11 +400,15 @@ export class UI {
     const transforms = () => this.group(this.btn('move', 'Move', T('move')), this.btn('rotate', 'Rotate', T('rotate')), this.btn('scale', 'Scale', T('scale')));
     if (mode === 'object') {
       this.rail.append(
-        this.group(this.menuBtn('add', 'Add mesh', () => [
-          ...PRIMITIVES.map((p) => ({ label: p.label, action: () => app.addPrimitive(p.type) })),
-          { separator: true, label: '' },
-          { label: 'Reference image…', hint: 'image plane', action: () => this.addReference() },
-        ])),
+        this.group(
+          this.menuBtn('add', 'Add', () => [
+            ...PRIMITIVES.map((p) => ({ label: p.label, action: () => app.addPrimitive(p.type) })),
+            { separator: true, label: '' },
+            { label: 'Reference image…', hint: 'image plane', action: () => this.addReference() },
+            { label: 'Armature', hint: 'single bone', action: () => app.addArmature() },
+          ]),
+          this.menuBtn('rig', 'Rig', () => this.rigItems()),
+        ),
         transforms(),
         this.group(
           this.btn('duplicate', 'Duplicate', () => app.duplicateObjects()),
@@ -339,6 +428,55 @@ export class UI {
             { label: 'To geometry bottom', action: () => app.setOrigin('bottom') },
             { label: 'To view centre', action: () => app.setOrigin('cursor') },
           ]),
+        ),
+      );
+    } else if (mode === 'edit' && app.active?.armature) {
+      this.rail.append(
+        transforms(),
+        this.group(
+          this.btn('boneExtrude', 'Extrude bone from joint (E)', () => app.extrudeBone()),
+          this.btn('boneAdd', 'Add bone', () => app.addBone()),
+          this.btn('subdivide', 'Subdivide bone', () => app.subdivideBones()),
+          this.btn('symmetrize', 'Symmetrize +X → −X (.L → .R)', () => app.symmetrizeBones()),
+          this.btn('trash', 'Delete bones (X)', () => app.deleteBonesOp(), { cls: 'danger' }),
+        ),
+        this.group(
+          this.menuBtn('selectMenu', 'Select', () => [
+            { label: 'All / none', hint: 'A', action: () => app.selectAll() },
+            { label: 'Invert', action: () => app.selectInvert() },
+            { label: 'Linked', hint: 'L', action: () => app.selectLinked() },
+            { label: 'Grow', action: () => app.selectGrow() },
+          ]),
+        ),
+      );
+    } else if (mode === 'pose') {
+      this.rail.append(
+        this.group(this.btn('rotate', 'Rotate bones (R)', T('rotate')), this.btn('move', 'Move bones (G)', T('move')), this.btn('scale', 'Scale bones (S)', T('scale'))),
+        this.group(
+          this.btn('clearPose', 'Clear selected bones (Alt+R)', () => app.clearPose()),
+          this.menuBtn('selectMenu', 'Select', () => [{ label: 'All / none', hint: 'A', action: () => app.selectAll() }, { label: 'None', action: () => app.selectNone() }]),
+          this.menuBtn('rig', 'Pose', () => [
+            { label: 'Clear selected bones', hint: 'Alt+R', action: () => app.clearPose() },
+            { label: 'Clear whole pose (rest)', action: () => app.clearPose(true) },
+          ]),
+        ),
+      );
+    } else if (mode === 'weight') {
+      const w = app.wbrush;
+      this.rail.append(
+        this.group(...WEIGHT_TOOLS.map((t) => this.btn(t.icon, `${t.label} — ${t.hint}`, () => { w.tool = t.tool; this.renderRail(); this.renderEditBar(); }, { active: w.tool === t.tool }))),
+        this.group(
+          this.btn('mirror', 'X symmetry (.L ↔ .R)', () => { w.symmetryX = !w.symmetryX; this.renderRail(); }, { active: w.symmetryX }),
+          this.btn('autoWeights', 'Automatic weights (replaces all)', () => app.autoWeightsActive()),
+          this.menuBtn('tools', 'Weight tools', () => [
+            { label: 'Automatic weights', hint: 'from bones', action: () => app.autoWeightsActive() },
+            { label: 'Assign Edit-mode selection', hint: 'weight 1', action: () => app.assignSelection(1) },
+            { label: 'Remove Edit-mode selection', action: () => app.assignSelection(0) },
+            { label: 'Mirror weights +X → −X', action: () => app.mirrorWeights() },
+            { label: 'Normalize (max 4 bones)', hint: 'as exported', action: () => app.normalizeWeights() },
+            { label: 'Clear this group', action: () => app.clearWeightGroup() },
+          ]),
+          this.groupPicker(),
         ),
       );
     } else if (mode === 'edit' || mode === 'uv') {
@@ -401,6 +539,8 @@ export class UI {
             { label: 'Mark seam', action: () => app.markSeam(true) },
             { label: 'Clear seam', action: () => app.markSeam(false) },
             { label: 'Seams from UV islands', action: () => app.uvSeamsFromIslands() },
+            { separator: true, label: '' },
+            { label: 'Live unwrap', hint: 're-unwrap on seam edits', checked: app.settings.liveUnwrap, action: () => { app.setLiveUnwrap(!app.settings.liveUnwrap); this.renderRail(); } },
           ]),
           mode === 'edit' ? this.btn('unwrap', 'Unwrap UVs (U)', () => app.uvUnwrap()) : null,
         ),
@@ -425,6 +565,28 @@ export class UI {
     }
   }
 
+  private rigItems(): MenuItem[] {
+    const app = this.app;
+    const arms = app.armatures();
+    const items: MenuItem[] = [{ label: 'Add armature', action: () => app.addArmature() }];
+    if (arms.length) {
+      items.push({ separator: true, label: '' });
+      for (const a of arms.slice(0, 6)) {
+        items.push({ label: `Bind to ${a.name}`, hint: 'automatic weights', action: () => app.bindToArmature(true, a.id) });
+        items.push({ label: `Bind to ${a.name}`, hint: 'empty groups', action: () => app.bindToArmature(false, a.id) });
+      }
+      items.push({ label: 'Unbind selected', action: () => app.unbind() });
+    }
+    return items;
+  }
+
+  /** Rail button showing the painted vertex group; opens a list of bones. */
+  private groupPicker() {
+    const app = this.app;
+    const b: HTMLButtonElement = h('button', { class: 'tool more', tip: `Painting: ${app.weightGroup ?? 'no group'}`, onclick: () => showMenu(b, app.weightGroups().map((g) => ({ label: g, checked: g === app.weightGroup, action: () => { app.setWeightGroup(g); } })), 'Bone / group') }, icon('bone', 24));
+    return b;
+  }
+
   private uvRail(): HTMLElement[] {
     const app = this.app, uv = this.uv;
     return [
@@ -440,12 +602,19 @@ export class UI {
         this.btn('pack', 'Pack islands', () => app.uvPack(), { cls: 'uvtool' }),
       ),
       this.group(
+        this.btn('pin', 'Pin selected UVs — unwrap keeps them in place', () => uv.pinSelected(true), { cls: 'uvtool' }),
+        this.btn('unpin', 'Unpin selected UVs', () => uv.pinSelected(false), { cls: 'uvtool' }),
+        this.btn('liveUnwrap', app.settings.liveUnwrap ? 'Live unwrap: on — dragging pins and editing seams re-solve islands' : 'Live unwrap: off', () => app.setLiveUnwrap(!app.settings.liveUnwrap), { cls: 'uvtool', active: app.settings.liveUnwrap }),
+        this.menuBtn('stretch', `Stretch display: ${uv.stretch}`, () => ([['off', 'Off'], ['angle', 'Angle (shape distortion)'], ['area', 'Area (relative size)']] as const).map(([v, l]) => ({ label: l, checked: uv.stretch === v, action: () => { uv.stretch = v; uv.redraw(); this.renderRail(); } })), `uvtool${uv.stretch !== 'off' ? ' active' : ''}`),
+      ),
+      this.group(
         this.btn('move', 'Grab UVs', () => uv.start('move'), { cls: 'uvtool' }),
         this.btn('rotate', 'Rotate UVs', () => uv.start('rotate'), { cls: 'uvtool' }),
         this.btn('scale', 'Scale UVs', () => uv.start('scale'), { cls: 'uvtool' }),
         this.menuBtn('tools', 'UV tools', () => [
           { label: 'Select all / none', action: () => uv.selectAll() },
           { label: 'Select islands', action: () => uv.selectLinked() },
+          { label: 'Select pinned', action: () => uv.selectPinned() },
           { separator: true, label: '' },
           { label: 'Flip horizontally', action: () => uv.op('flipU') },
           { label: 'Flip vertically', action: () => uv.op('flipV') },
@@ -461,7 +630,7 @@ export class UI {
           { label: 'Load texture…', action: () => this.loadTexture() },
           { label: 'Remove texture', action: () => this.setTexture(null), disabled: !app.active?.material.texture },
           { label: 'Checker preview', checked: app.vp.settings.checker, action: () => { app.vp.settings.checker = !app.vp.settings.checker; app.changed(); this.renderRail(); } },
-          { label: 'Export UV layout PNG', action: () => uv.exportLayout() },
+          { label: 'Export UV layout (texture guide)…', action: () => this.uvLayoutDialog() },
         ], 'uvtool'),
       ),
     ];
@@ -475,6 +644,7 @@ export class UI {
       h('button', { class: `chip${on ? ' on' : ''}`, tip: name, onclick: action }, icon(iconName, 20));
     const sep = () => h('span', { class: 'chip-sep' });
     const edit = app.isEditLike;
+    const armEdit = edit && !!app.active?.armature;
     const items: Node[] = [];
     if (app.mode === 'paint') {
       items.push(...this.paint.editBar());
@@ -485,13 +655,13 @@ export class UI {
     }
     if (edit) {
       items.push(
-        chip('vert', app.selectMode === 'vert', () => app.setSelectMode('vert'), 'Vertex select (1)'),
-        chip('edge', app.selectMode === 'edge', () => app.setSelectMode('edge'), 'Edge select (2)'),
-        chip('face', app.selectMode === 'face', () => app.setSelectMode('face'), 'Face select (3)'),
+        chip('vert', app.selectMode === 'vert', () => app.setSelectMode('vert'), armEdit ? 'Joint select (1)' : 'Vertex select (1)'),
+        chip('edge', app.selectMode === 'edge', () => app.setSelectMode('edge'), armEdit ? 'Bone select (2)' : 'Edge select (2)'),
+        armEdit ? null as any : chip('face', app.selectMode === 'face', () => app.setSelectMode('face'), 'Face select (3)'),
         sep(),
       );
     }
-    if (app.mode !== 'sculpt') {
+    if (app.mode !== 'sculpt' && app.mode !== 'weight') {
       const ops: [SelOp, string, string][] = [['set', 'selSet', 'Tap replaces selection'], ['add', 'selAdd', 'Tap adds / toggles'], ['sub', 'selSub', 'Tap removes from selection']];
       for (const [id, ic, t] of ops) items.push(chip(ic, app.selOp === id, () => { app.selOp = id; this.renderEditBar(); }, t));
       items.push(chip('selAll', false, () => app.selectAll(), 'Select all / none (A)'));
@@ -502,7 +672,7 @@ export class UI {
       const gBtn: HTMLButtonElement = h('button', { class: `chip${gz !== 'none' ? ' on' : ''}`, tip: `Gizmo: ${gName[gz]}`, onclick: () => showMenu(gBtn, (['move', 'rotate', 'scale', 'none'] as const).map((g) => ({ label: gName[g], checked: gz === g, action: () => { app.settings.gizmo = g; this.renderEditBar(); app.vp.requestRender(); } })), 'Gizmo') }, icon(gIcon[gz], 20));
       items.push(gBtn);
     }
-    if (edit) {
+    if (edit && !armEdit) {
       items.push(
         chip('xray', app.vp.settings.xray, () => { app.vp.settings.xray = !app.vp.settings.xray; app.changed(); this.renderEditBar(); }, 'X-ray: see & select through'),
         chip('mirror', app.settings.mirrorX, () => { app.settings.mirrorX = !app.settings.mirrorX; this.renderEditBar(); }, 'Mirror edits across X'),
@@ -516,17 +686,23 @@ export class UI {
       ], 'Proportional') }, icon('proportional', 20));
       items.push(pBtn);
     }
-    if (app.mode !== 'sculpt') items.push(chip('snap', app.settings.snap.enabled, () => { app.settings.snap.enabled = !app.settings.snap.enabled; this.renderEditBar(); }, 'Snap to increments'));
+    if (app.mode !== 'sculpt' && app.mode !== 'weight') items.push(chip('snap', app.settings.snap.enabled, () => { app.settings.snap.enabled = !app.settings.snap.enabled; this.renderEditBar(); }, 'Snap to increments'));
     const tap = app.gestures.settings.touchAsPen;
     items.push(chip('touchPen', tap, () => { app.gestures.settings.touchAsPen = !tap; this.saveInputSettings(); this.renderEditBar(); this.renderStatus(); },
       tap ? 'Touch acts like a pen: ON — 1 finger edits, 2 fingers navigate' : 'Touch acts like a pen: OFF — 1 finger navigates'));
+    if (app.mode === 'weight') {
+      const w = app.wbrush;
+      items.push(this.slider('radius', 'Brush radius', w.radius, 5, 300, 1, (v) => { w.radius = v; app.vp.requestRender(); }, 'px'));
+      items.push(this.slider('strength', 'Brush strength', w.strength, 0.01, 1, 0.01, (v) => { w.strength = v; }));
+      if (w.tool === 'draw') items.push(this.slider('modeWeight', 'Weight value', w.weight, 0, 1, 0.01, (v) => { w.weight = v; }));
+    }
     if (app.mode === 'sculpt') {
       const b = app.brush;
       items.push(this.slider('radius', 'Brush radius', b.radius, 5, 300, 1, (v) => { b.radius = v; app.vp.requestRender(); }, 'px'));
       items.push(this.slider('strength', 'Brush strength', b.strength, 0.01, 1, 0.01, (v) => { b.strength = v; app.vp.requestRender(); }));
       if (b.dyntopo) items.push(this.slider('detail', 'Detail size (smaller = finer)', b.detail, 2, 40, 1, (v) => { b.detail = v; }, 'px'));
     }
-    this.editBar.append(...items);
+    this.editBar.append(...items.filter(Boolean));
   }
 
   slider(iconName: string, name: string, value: number, min: number, max: number, step: number, set: (v: number) => void, unit = '') {
@@ -596,13 +772,110 @@ export class UI {
     return inp;
   }
 
+  /* ================================================================ timeline */
+  private tlDragging = false;
+
+  renderTimeline() {
+    const app = this.app;
+    const arm = app.animArm;
+    const act = app.action;
+    const show = !!arm && (app.mode === 'pose' || (app.mode === 'object' && !!act));
+    this.timeline.classList.toggle('hidden', !show);
+    if (!show) return;
+    // during playback / scrubbing only move the playhead
+    const track = this.timeline.querySelector('.tl-track') as HTMLElement | null;
+    const start = act?.start ?? 1, end = act?.end ?? 48;
+    const x = (f: number) => `${((f - start) / Math.max(1, end - start)) * 100}%`;
+    const frameInput = this.timeline.querySelector('input.num') as HTMLInputElement | null;
+    if (track && (app.playing || this.tlDragging) && this.timeline.dataset.key === `${arm!.id}|${app.mode}|${start}|${end}`) {
+      const head = track.querySelector('.tl-head') as HTMLElement;
+      head.style.left = x(app.frame);
+      (head.firstChild as HTMLElement).textContent = String(Math.round(app.frame));
+      if (frameInput && document.activeElement !== frameInput) frameInput.value = String(Math.round(app.frame));
+      return;
+    }
+    this.timeline.dataset.key = `${arm!.id}|${app.mode}|${start}|${end}`;
+    clear(this.timeline);
+    const chip = (iconName: string, tip: string, action: () => void, on = false) => h('button', { class: `chip${on ? ' on' : ''}`, tip, onclick: action }, icon(iconName, 20));
+    const tr = h('div', { class: 'tl-track', tip: 'Drag to scrub' });
+    for (let f = Math.ceil(start / 10) * 10; f <= end; f += 10) tr.append(h('div', { class: 'tl-mark', style: `left:${x(f)}` }));
+    for (const k of app.timelineKeys()) if (k >= start && k <= end) tr.append(h('div', { class: 'tl-tick', style: `left:${x(k)}` }));
+    tr.append(h('div', { class: 'tl-head', style: `left:${x(app.frame)}` }, h('span', {}, String(Math.round(app.frame)))));
+    const scrub = (e: PointerEvent) => {
+      const r = tr.getBoundingClientRect();
+      const t = Math.min(1, Math.max(0, (e.clientX - r.left) / Math.max(1, r.width)));
+      app.setFrame(Math.round(start + t * (end - start)));
+    };
+    tr.addEventListener('pointerdown', (e) => { e.preventDefault(); if (app.playing) app.togglePlay(); this.tlDragging = true; tr.setPointerCapture(e.pointerId); scrub(e); });
+    tr.addEventListener('pointermove', (e) => { if (this.tlDragging) scrub(e); });
+    const stop = () => { if (!this.tlDragging) return; this.tlDragging = false; this.renderTimeline(); };
+    tr.addEventListener('pointerup', stop);
+    tr.addEventListener('pointercancel', stop);
+    const fi = h('input', { class: 'num', type: 'text', inputmode: 'numeric', value: String(Math.round(app.frame)), 'aria-label': 'Frame' }) as HTMLInputElement;
+    fi.addEventListener('change', () => { const v = parseFloat(fi.value); if (isFinite(v)) app.setFrame(Math.round(v)); });
+    const actBtn: HTMLButtonElement = h('button', { class: 'chip tl-action', tip: 'Actions (animation clips)', onclick: () => showMenu(actBtn, this.actionItems(), 'Actions') }, icon('film', 18), act?.name ?? 'No action');
+    const posing = app.mode === 'pose';
+    this.timeline.append(...([
+      chip(app.playing ? 'pause' : 'play', app.playing ? 'Pause (Space)' : 'Play (Space)', () => app.togglePlay(), app.playing),
+      chip('prevKey', 'Previous key (↓)', () => app.jumpKey(-1)),
+      posing ? chip('key', 'Insert keyframe for selected bones (I)', () => app.insertKey()) : null as any,
+      posing ? chip('keyDel', 'Delete keyframe (Alt+I)', () => app.deleteKey()) : null as any,
+      chip('nextKey', 'Next key (↑)', () => app.jumpKey(1)),
+      tr,
+      h('span', { class: 'tl-range' }, `${start}–${end} · ${act?.fps ?? 24}fps`),
+      fi,
+      posing ? chip('autoKey', app.autoKey ? 'Auto-key: on — confirming a pose transform keys it' : 'Auto-key: off', () => { app.autoKey = !app.autoKey; this.renderTimeline(); }, app.autoKey) : null as any,
+      actBtn,
+    ] as (Node | null)[]).filter((n): n is Node => !!n));
+  }
+
+  private actionItems(): MenuItem[] {
+    const app = this.app;
+    const arm = app.animArm?.armature;
+    if (!arm) return [];
+    const act = app.action;
+    const items: MenuItem[] = arm.actions.map((a, i) => ({ label: a.name, hint: `${a.start}–${a.end}`, checked: i === arm.activeAction, action: () => app.setActiveAction(i) }));
+    if (items.length) items.push({ separator: true, label: '' });
+    items.push(
+      { label: 'New action', hint: 'starts from rest pose', action: () => app.newAction() },
+      { label: 'Duplicate action', disabled: !act, action: () => app.newAction(true) },
+      { label: 'Rename…', disabled: !act, action: () => this.promptText('Rename action', act!.name, (v) => app.renameAction(v)) },
+      { label: 'Frame range & speed…', action: () => this.rangeDialog() },
+      { label: 'Key interpolation', disabled: !act, submenu: () => [
+        { label: 'Ease in/out', action: () => app.setKeyInterp('ease') },
+        { label: 'Linear', action: () => app.setKeyInterp('linear') },
+        { label: 'Constant (step)', action: () => app.setKeyInterp('constant') },
+      ] },
+      { label: 'Delete action', disabled: !act, action: () => app.deleteAction() },
+    );
+    return items;
+  }
+
+  private promptText(title: string, value: string, done: (v: string) => void) {
+    const inp = h('input', { class: 'text', value }) as HTMLInputElement;
+    dialog(title, h('div', { class: 'settings' }, inp), [{ label: 'Cancel' }, { label: 'OK', primary: true, action: () => done(inp.value) }]);
+    setTimeout(() => inp.select(), 50);
+  }
+
+  private rangeDialog() {
+    const act = this.app.action;
+    const num = (label: string, v: number) => { const i = h('input', { class: 'num', type: 'text', inputmode: 'numeric', value: String(v) }) as HTMLInputElement; return [h('div', { class: 'row' }, h('span', { class: 'vlabel wide' }, label), i), i] as const; };
+    const [r1, s1] = num('Start frame', act?.start ?? 1), [r2, s2] = num('End frame', act?.end ?? 48), [r3, s3] = num('Frames per second', act?.fps ?? 24);
+    dialog('Frame range & speed', h('div', { class: 'settings' }, r1, r2, r3), [{ label: 'Cancel' }, { label: 'Apply', primary: true, action: () => {
+      const a = parseFloat(s1.value), b = parseFloat(s2.value), f = parseFloat(s3.value);
+      if (isFinite(a) && isFinite(b)) this.app.setActionRange(a, b, isFinite(f) ? f : undefined);
+    } }]);
+  }
+
   /* ================================================================ status */
   renderStatus() {
     const app = this.app;
     clear(this.statusEl);
     const a = app.active;
     let stats = '';
-    if (a && (app.isEditLike || app.mode === 'sculpt')) {
+    if (a?.armature && app.mode !== 'object') {
+      stats = `${a.armature.bones.length} bones` + (app.mode === 'pose' ? `  sel ${a.armature.selected.length}` : `  joints ${a.mesh.selV.size}/${a.mesh.verts.length}`);
+    } else if (a && (app.isEditLike || app.mode === 'sculpt' || app.mode === 'weight')) {
       const s = a.mesh.stats();
       stats = app.isEditLike ? `V ${a.mesh.selV.size}/${s.verts}  E ${a.mesh.selE.size}/${s.edges}  F ${a.mesh.selF.size}/${s.faces}  Tris ${s.tris}` : `V ${s.verts}  F ${s.faces}  Tris ${s.tris}`;
     } else {
@@ -624,6 +897,9 @@ export class UI {
       if (app.mode === 'sculpt') return 'Touch = pen: 1 finger sculpts anywhere · 2 fingers pan/zoom · orbit with the nav buttons';
       return 'Touch = pen: tap select · drag empty = box select · drag element = move · 2 fingers pan/zoom · orbit with the nav buttons';
     }
+    if (app.mode === 'weight') return `Painting ${app.weightGroup ?? '(no group)'} · blue 0 → red 1 · ${pen ? 'pen paints, fingers navigate' : 'drag on mesh to paint · drag off mesh to orbit'} · Ctrl inverts add/subtract`;
+    if (app.mode === 'pose') return (pen ? 'Pen: tap a bone to select, drag a bone to rotate it · fingers navigate' : 'Tap a bone to select · drag a bone to rotate it · R/G/S + X/Y/Z for exact moves') + ' · ◆ keys the selected bones at this frame';
+    if (app.isEditLike && app.active?.armature) return 'Tap joints or bones · drag a joint to move it · Extrude (E) grows a child bone from the selected joint';
     if (app.mode === 'sculpt' && app.brush.dyntopo) return (pen ? 'Pen sculpts' : 'Drag on mesh to sculpt') + ' · dynamic topology adds detail under the brush (Detail slider)';
     if (app.mode === 'sculpt') return pen ? 'Pen sculpts (pressure) · fingers navigate' : 'Drag on mesh to sculpt · drag off mesh to orbit · 2 fingers pan/zoom';
     if (app.tool === 'loopcut') return 'Tap an edge to insert an edge loop';
@@ -683,7 +959,7 @@ export class UI {
       onclick: (e: MouseEvent) => { if (app.mode !== 'object') app.setMode('object'); app.selectObject(o, e.shiftKey || app.selOp === 'add' ? 'add' : 'set'); },
     },
       h('span', { class: 'oname' }, o.name),
-      h('span', { class: 'ostat' }, `${o.mesh.faces.length}f`),
+      h('span', { class: 'ostat' }, o.armature ? `${o.armature.bones.length}b` : `${o.mesh.faces.length}f`),
       h('button', { class: 'iconbtn small', tip: o.visible ? 'Hide' : 'Show', onclick: (e: Event) => { e.stopPropagation(); app.record('Visibility'); o.visible = !o.visible; app.changed(); } }, icon(o.visible ? 'eye' : 'eyeoff', 18)),
     )));
     this.panel.append(sec('Scene', list));
@@ -691,6 +967,7 @@ export class UI {
     const a = app.active;
     if (app.mode === 'sculpt') this.panel.append(this.brushSection());
     if (app.mode === 'paint') { this.panel.append(...this.paint.panel()); this.panel.scrollTop = this.panelScroll; return; }
+    if (app.mode === 'weight' && a) this.panel.append(this.weightSection());
     if (a) {
       // object properties
       const name = h('input', { class: 'text', value: a.name }) as HTMLInputElement;
@@ -712,6 +989,11 @@ export class UI {
           h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: a.smooth, onchange: (e: Event) => app.setShading((e.target as HTMLInputElement).checked) }), 'Smooth shading'),
         ),
       ));
+      if (a.armature) {
+        this.panel.append(this.bonesSection(a));
+        this.panel.scrollTop = this.panelScroll;
+        return;
+      }
       // modifiers
       const mods = h('div', {}, a.modifiers.map((md) => {
         const head = h('div', { class: 'modhead' },
@@ -731,6 +1013,12 @@ export class UI {
           body = h('div', { class: 'row seg' }, ['X', 'Y', 'Z'].map((l, i) => h('button', { class: `segbtn${md.axis === i ? ' on' : ''}`, onclick: () => { app.record('Mirror axis'); md.axis = i as 0 | 1 | 2; app.changed(); } }, l)));
         } else if (md.type === 'subsurf') {
           body = h('div', { class: 'row seg' }, h('span', { class: 'vlabel' }, 'Levels'), [1, 2, 3].map((l) => h('button', { class: `segbtn${md.levels === l ? ' on' : ''}`, onclick: () => { app.record('Subdiv levels'); md.levels = l; app.changed(); } }, String(l))));
+        } else if (md.type === 'armature') {
+          const arms = app.armatures();
+          body = h('div', {},
+            h('div', { class: 'row seg' }, h('span', { class: 'vlabel' }, 'Rig'), arms.length ? arms.map((ar) => h('button', { class: `segbtn${md.target === ar.id ? ' on' : ''}`, onclick: () => { app.record('Armature target'); md.target = ar.id; app.changed(); } }, ar.name)) : h('span', { class: 'note' }, 'no armature in scene')),
+            h('div', { class: 'note' }, `${a.mesh.groups.length} vertex group${a.mesh.groups.length === 1 ? '' : 's'} · deforms in Object & Pose mode`),
+          );
         } else if (md.type === 'remesh' || md.type === 'decimate') body = this.heavyModifierBody(md);
         else body = this.shapeModifierBody(md);
         return h('div', { class: 'mod' }, head, body);
@@ -745,6 +1033,7 @@ export class UI {
         { label: 'Simple deform', hint: 'twist / bend / taper / stretch', action: () => app.addModifier('deform') },
         { label: 'Smooth', hint: 'relax vertices', action: () => app.addModifier('smooth') },
         { label: 'Wave', hint: 'sine displacement', action: () => app.addModifier('wave') },
+        { label: 'Armature', hint: 'bind via Rig menu', action: () => app.addModifier('armature') },
       ], 'Add modifier') }, '+ Add modifier');
       const evalFaces = app.vp.view(a.id)?.evalMesh?.faces.length;
       const resultRow = a.modifiers.some((m) => m.enabled) && evalFaces !== undefined
@@ -888,6 +1177,88 @@ export class UI {
     );
   }
 
+  /** Bone list + active bone settings for an armature object. */
+  private bonesSection(o: SceneObject) {
+    const app = this.app, arm = o.armature!;
+    const depth = (i: number) => { let d = 0; for (let p = arm.bones[i].parent; p >= 0 && d < 32; p = arm.bones[p].parent) d++; return d; };
+    const order: number[] = [];
+    const visit = (i: number) => { order.push(i); arm.bones.forEach((b, k) => { if (b.parent === i) visit(k); }); };
+    arm.bones.forEach((b, i) => { if (b.parent < 0 || b.parent >= arm.bones.length) visit(i); });
+    const editing = app.mode === 'edit' && app.editObj === o;
+    const isSel = (i: number) => editing ? o.mesh.selV.has(arm.bones[i].head) && o.mesh.selV.has(arm.bones[i].tail) : app.mode === 'pose' && arm.selected.includes(i);
+    const list = h('div', { class: 'outliner' }, order.map((i) => h('div', {
+      class: `orow${isSel(i) ? ' sel' : ''}${arm.active === i ? ' act' : ''}`,
+      style: `padding-left:${8 + depth(i) * 12}px`,
+      onclick: () => app.pickBoneFromList(o, i),
+    }, h('span', { class: 'oname' }, arm.bones[i].name), arm.bones[i].deform ? null : h('span', { class: 'ostat' }, 'no deform'))));
+    const out = h('section', { class: 'psec' }, h('h3', {}, `Bones · ${arm.bones.length}`), list);
+    const i = arm.active;
+    const b = arm.bones[i];
+    if (!b) { out.append(h('div', { class: 'note' }, 'Tap a bone to edit its name, parent and roll.')); return out; }
+    const name = h('input', { class: 'text', value: b.name }) as HTMLInputElement;
+    name.addEventListener('change', () => app.renameBone(o, i, name.value));
+    const parent = h('select', { class: 'text' }, h('option', { value: '-1' }, '(none)'), arm.bones.map((x, k) => (k === i ? null : h('option', { value: String(k), selected: b.parent === k }, x.name)))) as HTMLSelectElement;
+    parent.addEventListener('change', () => app.setBoneParent(o, i, +parent.value));
+    const roll = h('input', { class: 'num', type: 'text', inputmode: 'decimal', value: fmt(deg(b.roll), 1) }) as HTMLInputElement;
+    roll.addEventListener('change', () => { const v = parseFloat(roll.value); if (isFinite(v)) app.setBoneProp(o, i, 'Bone roll', (x) => (x.roll = rad(v))); });
+    out.append(
+      h('div', { class: 'row' }, h('span', { class: 'vlabel' }, 'Name'), name),
+      h('div', { class: 'row' }, h('span', { class: 'vlabel' }, 'Parent'), parent),
+      h('div', { class: 'row' }, h('span', { class: 'vlabel' }, 'Roll°'), roll),
+      h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: b.deform, onchange: (e: Event) => app.setBoneProp(o, i, 'Bone deform', (x) => (x.deform = (e.target as HTMLInputElement).checked)) }), 'Deforms the mesh'),
+    );
+    if (app.mode === 'pose') out.append(h('div', { class: 'row' }, h('button', { class: 'tiny', onclick: () => app.clearPose() }, 'Clear selected'), h('button', { class: 'tiny', onclick: () => app.clearPose(true) }, 'Clear all')));
+    // inverse kinematics
+    out.append(h('h3', {}, 'Inverse kinematics'));
+    const ik = b.ik;
+    if (!ik) {
+      out.append(
+        h('div', { class: 'note' }, 'IK makes this bone\'s tip reach for a target bone, bending the bones above it.'),
+        h('div', { class: 'row' },
+          h('button', { class: 'tiny', onclick: () => app.addIKTarget(o, i) }, 'Add IK + target bone'),
+          h('button', { class: 'tiny', onclick: () => app.setBoneIK(o, i, {}) }, 'Add IK')),
+      );
+    } else {
+      const boneSel = (cur: number, set: (v: number) => void, none: string) => {
+        const el = h('select', { class: 'text' }, h('option', { value: '-1' }, none), arm.bones.map((x, k) => (k === i ? null : h('option', { value: String(k), selected: cur === k }, x.name)))) as HTMLSelectElement;
+        el.addEventListener('change', () => set(+el.value));
+        return el;
+      };
+      const pa = h('input', { class: 'num', type: 'text', inputmode: 'decimal', value: fmt(deg(ik.poleAngle), 1) }) as HTMLInputElement;
+      pa.addEventListener('change', () => { const v = parseFloat(pa.value); if (isFinite(v)) app.setBoneIK(o, i, { poleAngle: rad(v) }); });
+      out.append(...[
+        h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: ik.enabled, onchange: (e: Event) => app.setBoneIK(o, i, { enabled: (e.target as HTMLInputElement).checked }) }), 'Enabled'),
+        h('div', { class: 'row' }, h('span', { class: 'vlabel' }, 'Target'), boneSel(ik.target, (v) => app.setBoneIK(o, i, { target: v }), '(choose a bone)')),
+        h('div', { class: 'row' }, h('span', { class: 'vlabel' }, 'Chain'),
+          h('button', { class: 'mbtn small', tip: 'Fewer bones', onclick: () => app.setBoneIK(o, i, { chain: Math.max(1, (ik.chain || rig.ikChain(arm, i).length) - 1) }) }, icon('minus', 14)),
+          h('span', { class: 'pval' }, ik.chain ? `${ik.chain} bone${ik.chain > 1 ? 's' : ''}` : 'to root'),
+          h('button', { class: 'mbtn small', tip: 'More bones', onclick: () => app.setBoneIK(o, i, { chain: Math.min(arm.bones.length, (ik.chain || rig.ikChain(arm, i).length) + 1) }) }, icon('plus', 14))),
+        h('div', { class: 'row' }, h('span', { class: 'vlabel' }, 'Pole'), boneSel(ik.pole, (v) => app.setBoneIK(o, i, { pole: v }), '(none)')),
+        ik.pole >= 0 ? h('div', { class: 'row' }, h('span', { class: 'vlabel' }, 'Pole°'), pa) : null,
+        ik.target >= 0 && !rig.validIK(arm, i) ? h('div', { class: 'note' }, 'The target is moved by this chain, so IK is off. Use an unparented control bone.') : null,
+        h('div', { class: 'row' }, h('button', { class: 'tiny', onclick: () => app.setBoneIK(o, i, null) }, 'Remove IK')),
+      ].filter((n): n is HTMLDivElement | HTMLLabelElement => !!n));
+    }
+    return out;
+  }
+
+  /** Weight mode: which bone group to paint, plus brush details. */
+  private weightSection() {
+    const app = this.app, w = app.wbrush;
+    const groups = app.weightGroups();
+    const list = h('div', { class: 'outliner' }, groups.length ? groups.map((g) => h('div', { class: `orow${g === app.weightGroup ? ' sel act' : ''}`, onclick: () => app.setWeightGroup(g) }, h('span', { class: 'oname' }, g))) : h('div', { class: 'note' }, 'Bind this mesh to an armature (Object mode → Rig) to get one group per bone.'));
+    const check = (label: string, v: boolean, set: (x: boolean) => void) => h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: v, onchange: (e: Event) => { set((e.target as HTMLInputElement).checked); this.renderRail(); } }), label);
+    return h('section', { class: 'psec' }, h('h3', {}, 'Weights'), list,
+      h('div', { class: 'row seg' }, h('span', { class: 'vlabel' }, 'Falloff'), (['smooth', 'sphere', 'sharp', 'linear'] as const).map((f) => h('button', { class: `segbtn${w.falloff === f ? ' on' : ''}`, onclick: () => { w.falloff = f; this.renderPanel(); } }, f))),
+      check('Pen pressure → strength', w.pressureStrength, (x) => (w.pressureStrength = x)),
+      check('X symmetry (paints the .L / .R partner)', w.symmetryX, (x) => (w.symmetryX = x)),
+      h('div', { class: 'row' },
+        h('button', { class: 'tiny', onclick: () => app.autoWeightsActive() }, 'Automatic weights'),
+        h('button', { class: 'tiny', onclick: () => app.normalizeWeights() }, 'Normalize')),
+      h('div', { class: 'note' }, 'The exported skin keeps the 4 strongest bones per vertex, normalised.'),
+    );
+  }
+
   private brushSection() {
     const app = this.app, b = app.brush;
     const row = (label: string, el: Node) => h('div', { class: 'row' }, h('span', { class: 'vlabel' }, label), el);
@@ -977,7 +1348,7 @@ export class UI {
       h('div', { class: 'row' }, h('span', { class: 'vlabel wide' }, 'Palm rejection'), seg([['auto', 'Auto'], ['on', 'Pen only'], ['off', 'Off']], g.palmRejection, (v) => { g.palmRejection = v; s.palmRejection = v; if (v === 'off' || v === 'auto') app.gestures.resetPen(); this.renderStatus(); this.saveInputSettings(); })),
       h('p', { class: 'note' }, 'Auto: once an active pen is used, fingers only navigate (orbit / pan / zoom) and the pen does all editing. Pen barrel button drag orbits.'),
       check('Touch acts like a pen (1 finger edits, 2 fingers navigate)', g.touchAsPen, (x) => { g.touchAsPen = x; this.saveInputSettings(); this.renderEditBar(); this.renderStatus(); }),
-      h('p', { class: 'note' }, 'Turn this on if your stylus is reported as a finger (e.g. Lenovo Tab Pen Plus on the Idea Tab Pro): the pen then taps, box-selects, moves and sculpts like a real pen.'),
+      h('p', { class: 'note' }, 'Turn this on if your stylus is reported as a finger: the pen then taps, box-selects, moves and sculpts like a real pen.'),
       h('div', { class: 'row' }, h('span', { class: 'vlabel wide' }, 'Pen detection'), seg([['auto', 'Auto'], ['thin', 'Thin contact = pen']], g.stylusDetect, (v) => { g.stylusDetect = v; this.saveInputSettings(); })),
       h('p', { class: 'note' }, 'Use "Thin contact = pen" only if the stylus test shows your pen arriving as a finger.'),
       h('div', { class: 'row' },
@@ -1021,6 +1392,7 @@ export class UI {
       ['Transform buttons', 'Then drag anywhere; X/Y/Z chips constrain; ✓ confirms'],
       ['Proportional', 'Chip or O toggles; while moving use −/+ in the bar, the mouse wheel or [ ]'],
       ['Knife', 'Drag a straight line across faces; repeat for more cuts'],
+      ['UV pins & live unwrap', 'UV mode: pin points (red squares), Unwrap keeps them · with Live unwrap on, dragging pins or editing seams re-solves the island · Stretch shows distortion (blue none → red)'],
       ['Remesh / decimate', 'Modifiers in the panel, or one-shot from the globe menu (Object & Sculpt rail, Edit → Mesh tools)'],
       ['Paint: views', 'Split, 2D-only or 3D-only from the layout chip. Paint on the model or on the flat texture'],
       ['Paint: 2D canvas', 'One finger / pen paints · two fingers pan + zoom · barrel button or middle mouse pans'],
@@ -1029,7 +1401,12 @@ export class UI {
       ['Paint keys', 'B brush · P pencil · E eraser · G fill · I picker · S smudge · L line · U rect · O ellipse · D gradient · M select · V move · X swap colours · [ ] size · Esc deselect'],
       ['Modifiers', 'Mirror, Subdivision, Array, Solidify, Simple deform, Smooth, Wave, Remesh, Decimate; ↑ reorders'],
       ['Spin / poke', 'Edit → Mesh tools. Spin sweeps the selected edges around the object origin (lathe)'],
-      ['Keys', 'Tab edit · G/R/S + X/Y/Z · Alt+S shrink/fatten · E extrude + X/Y/Z · E extrude · I inset · Ctrl+B bevel · K knife · O proportional · Ctrl+R loop cut · M merge · F fill · J connect · L linked · U unwrap · A all · X delete · Shift+D duplicate · Ctrl+Z undo'],
+      ['Rigging', 'Add → Armature · Edit mode: select a joint, Extrude (E) grows a bone · select mesh + armature, Rig → Bind'],
+      ['Pose / weights', 'Pose mode: drag a bone to rotate it · Weight mode paints the chosen bone (blue 0 → red 1)'],
+      ['Animation', 'Pose mode timeline: drag to scrub, ◆ keys selected bones, auto-key keys every confirmed pose change · the film button manages actions (clips), range and fps'],
+      ['IK', 'Panel → Inverse kinematics → "Add IK + target bone", then move the target bone in Pose mode'],
+      ['Animation keys', 'I key · Alt+I delete key · Space play · ←/→ frame · ↑/↓ next/previous key · Alt+R clear pose'],
+      ['Keys', 'Tab edit · G/R/S + X/Y/Z · Alt+S shrink/fatten · E extrude · I inset · Ctrl+B bevel · K knife · O proportional · Ctrl+R loop cut · M merge · F fill · J connect · L linked · U unwrap · A all · X delete · Shift+D duplicate · Ctrl+Z undo'],
       ['Mouse', 'Left select/box · Middle orbit · Shift+Middle / Right pan · Wheel zoom'],
     ];
     dialog('Gestures & shortcuts', h('table', { class: 'help' }, rows.map(([a, b]) => h('tr', {}, h('td', {}, a), h('td', {}, b)))));

@@ -2,13 +2,15 @@ import * as THREE from 'three';
 import { LineSegments2 } from 'three/examples/jsm/lines/LineSegments2.js';
 import { LineSegmentsGeometry } from 'three/examples/jsm/lines/LineSegmentsGeometry.js';
 import { LineMaterial } from 'three/examples/jsm/lines/LineMaterial.js';
-import { Scene, SceneObject } from '../core/scene';
+import { Scene, SceneObject, evalContext, armatureKey } from '../core/scene';
+import { evalArmature, boneLength } from '../core/armature';
+import { weightColor } from '../core/skin';
 import { Mesh, parseKey } from '../core/mesh';
 import { evaluate, HEAVY_MODIFIERS } from '../core/modifiers';
 import { buildGeometry, refreshGeometry, BuiltGeometry } from './geometry';
 import { V3 } from '../core/vec';
 
-export type AppMode = 'object' | 'edit' | 'sculpt' | 'uv' | 'paint';
+export type AppMode = 'object' | 'edit' | 'sculpt' | 'uv' | 'paint' | 'pose' | 'weight';
 
 export interface ViewSettings {
   xray: boolean;
@@ -99,6 +101,12 @@ class ObjectView {
   textureKey = '';
   unlit = false;
   depthMesh: THREE.Mesh;
+  // armature display
+  bones: LineSegments2 | null = null;
+  boneKey = '';
+  /** posed head / tail of each bone in object space */
+  boneEnds: [THREE.Vector3, THREE.Vector3][] = [];
+  weightKey = '';
 
   constructor(public obj: SceneObject, depthMat: THREE.Material) {
     this.material = new THREE.MeshStandardMaterial({ color: 0xcccccc, roughness: 0.75, metalness: 0, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 });
@@ -115,6 +123,7 @@ class ObjectView {
     this.material.map?.dispose();
     this.disposeOverlay();
     this.outline?.geometry.dispose();
+    this.bones?.geometry.dispose();
   }
 
   disposeOverlay() {
@@ -147,6 +156,8 @@ export class Viewport {
   private depthW = 0;
   private depthH = 0;
   private depthValid = false;
+  private depthNear = 0;
+  private depthFar = 1;
   private pointMat: THREE.ShaderMaterial;
   private lineMat: LineMaterial;
   private lineMatXray: LineMaterial;
@@ -164,6 +175,9 @@ export class Viewport {
   /** Set while a transform / stroke is running: heavy modifiers aren't re-evaluated. */
   deferHeavy = false;
   settings: ViewSettings = { xray: false, wireframe: false, showModifiersInEdit: true, checker: false, showGrid: true };
+  /** Vertex group shown as a heat map in weight mode. */
+  weightGroup: string | null = null;
+  private boneMat: LineMaterial;
 
   constructor(public canvas: HTMLCanvasElement, opts: { antialias?: boolean } = {}) {
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: opts.antialias ?? true, alpha: false, preserveDrawingBuffer: false, powerPreference: 'high-performance' });
@@ -175,16 +189,20 @@ export class Viewport {
     this.grid = makeGrid();
     this.scene3.add(this.grid);
 
+    // Linear view depth, remapped to [near, far] and packed into 24 bits with exact integer
+    // ops. Packing the non-linear gl_FragCoord.z with float divisions lost too much precision
+    // on mobile GPUs: interior vertices tested as hidden and only silhouette ones (whose
+    // neighbourhood touches the cleared background) survived box select.
     this.depthMat = new THREE.ShaderMaterial({
-      vertexShader: 'void main(){ gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }',
-      fragmentShader: `precision highp float;
+      uniforms: { uNear: { value: 0 }, uFar: { value: 1 } },
+      vertexShader: `varying float vViewZ;
+        void main(){ vec4 mv = modelViewMatrix * vec4(position,1.0); vViewZ = -mv.z; gl_Position = projectionMatrix * mv; }`,
+      fragmentShader: `precision highp float; precision highp int;
+        uniform float uNear; uniform float uFar; varying float vViewZ;
         void main(){
-          float d = clamp(gl_FragCoord.z, 0.0, 1.0);
-          float v = floor(d * 16777215.0);
-          float r = floor(v / 65536.0);
-          float g = floor((v - r * 65536.0) / 256.0);
-          float b = v - r * 65536.0 - g * 256.0;
-          gl_FragColor = vec4(r / 255.0, g / 255.0, b / 255.0, 1.0);
+          float d = clamp((vViewZ - uNear) / (uFar - uNear), 0.0, 1.0);
+          uint v = uint(d * 16777215.0 + 0.5);
+          gl_FragColor = vec4(float((v >> 16u) & 255u), float((v >> 8u) & 255u), float(v & 255u), 255.0) / 255.0;
         }`,
       side: THREE.DoubleSide,
     });
@@ -199,6 +217,7 @@ export class Viewport {
     });
     this.lineMat = new LineMaterial({ linewidth: 1.6, vertexColors: true, worldUnits: false });
     this.lineMatXray = new LineMaterial({ linewidth: 1.6, vertexColors: true, worldUnits: false, depthTest: false, transparent: true });
+    this.boneMat = new LineMaterial({ linewidth: 1.6, vertexColors: true, worldUnits: false, depthTest: false, transparent: true });
     this.outlineMat = new LineMaterial({ linewidth: 1.2, color: 0xe08a2c, worldUnits: false });
     this.outlineMatActive = new LineMaterial({ linewidth: 1.6, color: 0xffb347, worldUnits: false });
     this.faceSelMat = new THREE.MeshBasicMaterial({ color: 0xff9a1f, transparent: true, opacity: 0.32, depthWrite: false, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 });
@@ -216,7 +235,7 @@ export class Viewport {
     this.renderer.setPixelRatio(dpr);
     this.renderer.setSize(this.width, this.height, false);
     this.cam.aspect = this.width / this.height;
-    for (const m of [this.lineMat, this.lineMatXray, this.outlineMat, this.outlineMatActive]) m.resolution.set(this.width, this.height);
+    for (const m of [this.lineMat, this.lineMatXray, this.outlineMat, this.outlineMatActive, this.boneMat]) m.resolution.set(this.width, this.height);
     this.pointMat.uniforms.size.value = (matchMedia('(pointer: coarse)').matches ? 9 : 7) * dpr;
     this.requestRender();
   }
@@ -267,12 +286,13 @@ export class Viewport {
     v.group.scale.set(...o.scale);
     v.group.updateMatrixWorld(true);
     const isActive = scene.activeId === o.id;
-    const editing = isActive && (mode === 'edit' || mode === 'uv' || mode === 'sculpt' || mode === 'paint');
+    const editing = isActive && (mode === 'edit' || mode === 'uv' || mode === 'sculpt' || mode === 'paint' || mode === 'weight');
     const meshEditing = isActive && (mode === 'edit' || mode === 'uv');
-    const useMods = !(editing && (mode === 'sculpt' || !this.settings.showModifiersInEdit));
-    const mods = useMods ? o.modifiers.filter((m) => m.enabled && !(editing && HEAVY_MODIFIERS.includes(m.type))) : [];
+    const useMods = !(editing && (mode === 'sculpt' || mode === 'weight' || !this.settings.showModifiersInEdit));
+    // armature deformation is shown in object / pose mode only: edits and painting happen on the rest shape
+    const mods = useMods ? o.modifiers.filter((m) => m.enabled && !(editing && (HEAVY_MODIFIERS.includes(m.type) || m.type === 'armature'))) : [];
     const heavy = mods.some((m) => HEAVY_MODIFIERS.includes(m.type));
-    const modsKey = JSON.stringify(mods);
+    const modsKey = JSON.stringify(mods) + (mods.some((m) => m.type === 'armature') ? armatureKey(scene, o) : '');
     const key = `${modsKey}|${o.smooth}`;
     // display geometry
     if (!mods.length) {
@@ -288,7 +308,7 @@ export class Viewport {
       const stale = heavy && this.deferHeavy && v.built && v.displayKey.startsWith(`${key}|v`);
       if (v.displayKey !== fullKey && !stale) {
         if (v.built && v.built !== v.cage) v.built.geometry.dispose();
-        v.evalMesh = evaluate(o.mesh, mods);
+        v.evalMesh = evaluate(o.mesh, mods, evalContext(scene, o));
         v.built = buildGeometry(v.evalMesh, o.smooth);
         v.display.geometry = v.built.geometry;
         v.displayKey = fullKey;
@@ -314,7 +334,15 @@ export class Viewport {
     if (mat.map) mat.color.set('#ffffff');
     if (unlit) { mat.emissive.set(mat.map ? '#ffffff' : o.material.color); mat.color.set('#000000'); mat.roughness = 1; mat.metalness = 0; }
     else mat.emissive.set('#000000');
-    const xray = meshEditing && this.settings.xray;
+    // weight paint heat map
+    const showWeights = editing && mode === 'weight';
+    if (showWeights) this.syncWeightColors(v);
+    if (mat.vertexColors !== showWeights) { mat.vertexColors = showWeights; mat.needsUpdate = true; }
+    if (showWeights) {
+      mat.color.set('#ffffff'); mat.emissive.set('#000000');
+      if (mat.map) { mat.map = null; mat.emissiveMap = null; v.textureKey = ''; mat.needsUpdate = true; }
+    }
+    const xray = (meshEditing || (editing && mode === 'weight')) && (this.settings.xray || !!o.armature);
     const opacity = Math.max(0, Math.min(1, o.material.opacity ?? 1));
     const blend = !!mat.map && !!o.material.blendAlpha && !o.material.alphaClip;
     mat.transparent = xray || opacity < 1 || blend;
@@ -325,7 +353,7 @@ export class Viewport {
     mat.wireframe = this.settings.wireframe && !editing;
 
     // object-mode selection outline
-    const showOutline = mode === 'object' && scene.selected.has(o.id) || (this.settings.wireframe && !editing);
+    const showOutline = !o.armature && (mode === 'object' && scene.selected.has(o.id) || (this.settings.wireframe && !editing));
     if (showOutline) {
       const okey = `${v.displayKey}|${o.mesh.version}`;
       if (!v.outline || v.outlineKey !== okey) {
@@ -349,6 +377,10 @@ export class Viewport {
     if (meshEditing) this.syncOverlay(v, xray);
     else if (v.points) v.disposeOverlay();
 
+    // bones
+    if (o.armature) this.syncBones(v, scene, mode, editing);
+    else if (v.bones) { v.group.remove(v.bones); v.bones.geometry.dispose(); v.bones = null; v.boneEnds = []; }
+
     // cage geometry used for picking / depth
     if (editing) {
       if (!mods.length) v.cage = v.built;
@@ -360,6 +392,82 @@ export class Viewport {
       if (v.cage && v.cage !== v.built) v.cage.geometry.dispose();
       v.cage = null;
     }
+  }
+
+  private syncWeightColors(v: ObjectView) {
+    const m = v.obj.mesh;
+    const b = v.built;
+    if (!b) return;
+    const g = this.weightGroup ? m.groups.indexOf(this.weightGroup) : -1;
+    const key = `${b.topoId}|${b.version}|${m.weightId}|${g}|${b.geometry.id}`;
+    if (v.weightKey === key && b.geometry.getAttribute('color')) return;
+    v.weightKey = key;
+    const cv = b.cornerVert;
+    const col = new Float32Array(cv.length * 3);
+    const perVert = m.verts.map((_, i) => weightColor(g >= 0 ? m.weight(i, g) : 0));
+    for (let i = 0; i < cv.length; i++) col.set(perVert[cv[i]] ?? [0, 0, 0.5], i * 3);
+    b.geometry.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  }
+
+  private syncBones(v: ObjectView, scene: Scene, mode: AppMode, editing: boolean) {
+    const o = v.obj, arm = o.armature!, m = o.mesh;
+    const isActive = scene.activeId === o.id;
+    // weight painting happens on the rest shape, so bound rigs are shown at rest too
+    const rest = (isActive && mode === 'edit') || mode === 'weight';
+    const posing = isActive && mode === 'pose';
+    const objSel = mode === 'object' && scene.selected.has(o.id);
+    const key = `${m.version}|${rest}|${posing}|${objSel}|${isActive}|${arm.selected}|${arm.active}|` + arm.bones.map((b) => `${b.parent}:${b.head}:${b.tail}:${b.roll}:${b.pose.rot}:${b.pose.loc}:${b.pose.scale}:${b.ik ? JSON.stringify(b.ik) : ''}`).join(';');
+    if (v.bones && v.boneKey === key) return;
+    v.boneKey = key;
+    const ev = evalArmature(m, arm, !rest);
+    const pos: number[] = [], col: number[] = [];
+    const sel = new Set(arm.selected);
+    const base = new THREE.Color(rest ? '#7d838f' : '#b8bcc6');
+    const cSel = new THREE.Color('#59b8ff'), cAct = new THREE.Color('#a8deff');
+    const cObj = new THREE.Color(isActive ? '#ffb347' : '#e08a2c');
+    v.boneEnds = [];
+    arm.bones.forEach((b, i) => {
+      const L = boneLength(m, b) || 0.001;
+      const M = ev.posed[i];
+      const P = (x: number, y: number, z: number) => new THREE.Vector3(x, y, z).applyMatrix4(M);
+      const head = P(0, 0, 0), tail = P(0, L, 0);
+      v.boneEnds.push([head, tail]);
+      const r = L * 0.1, y = L * 0.15;
+      const ring = [P(r, y, 0), P(0, y, r), P(-r, y, 0), P(0, y, -r)];
+      const segs: [THREE.Vector3, THREE.Vector3][] = [];
+      for (let k = 0; k < 4; k++) segs.push([head, ring[k]], [ring[k], ring[(k + 1) % 4]], [ring[k], tail]);
+      const c = posing ? (i === arm.active && sel.has(i) ? cAct : sel.has(i) ? cSel : base) : objSel ? cObj : base;
+      for (const [a, bb] of segs) { pos.push(a.x, a.y, a.z, bb.x, bb.y, bb.z); col.push(c.r, c.g, c.b, c.r, c.g, c.b); }
+    });
+    if (v.bones) { v.group.remove(v.bones); v.bones.geometry.dispose(); v.bones = null; }
+    if (!pos.length) return;
+    const g = new LineSegmentsGeometry();
+    g.setPositions(pos);
+    g.setColors(col);
+    v.bones = new LineSegments2(g, this.boneMat);
+    v.bones.renderOrder = 6;
+    v.group.add(v.bones);
+    void editing;
+  }
+
+  /** World-space posed bone ends of an armature object. */
+  boneEndsWorld(o: SceneObject): [THREE.Vector3, THREE.Vector3][] {
+    const v = this.views.get(o.id);
+    if (!v) return [];
+    v.group.updateMatrixWorld(true);
+    return v.boneEnds.map(([a, b]) => [a.clone().applyMatrix4(v.group.matrixWorld), b.clone().applyMatrix4(v.group.matrixWorld)]);
+  }
+
+  /** Nearest bone of an armature object to a screen point (within r px), or -1. */
+  pickBone(o: SceneObject, x: number, y: number, r: number): number {
+    let best = -1, bd = r;
+    this.boneEndsWorld(o).forEach(([a, b], i) => {
+      const sa = this.project(a), sb = this.project(b);
+      if (sa.behind && sb.behind) return;
+      const d = segDist2D(x, y, sa.x, sa.y, sb.x, sb.y);
+      if (d < bd) { bd = d; best = i; }
+    });
+    return best;
   }
 
   private syncOverlay(v: ObjectView, xray: boolean) {
@@ -445,6 +553,17 @@ export class Viewport {
       if (!o.visible) continue;
       const v = this.views.get(o.id);
       if (!v) continue;
+      if (o.armature) {
+        const bi = this.pickBone(o, x, y, 16);
+        if (bi >= 0) {
+          const [a, b] = this.boneEndsWorld(o)[bi];
+          const p = a.clone().lerp(b, 0.5);
+          // bones draw on top: prefer them over surfaces
+          const d = 0;
+          if (!best || d < best.distance) best = { obj: o, point: p, distance: d };
+        }
+        continue;
+      }
       const hits = rc.intersectObject(v.display, false);
       if (hits.length && (!best || hits[0].distance < best.distance)) best = { obj: o, point: hits[0].point, distance: hits[0].distance };
       // wire-only / point-only objects: pick by projected vertices
@@ -503,6 +622,10 @@ export class Viewport {
       this.depthScene.add(v.depthMesh);
     }
     this.cam.update();
+    const cam = this.cam.camera as THREE.PerspectiveCamera | THREE.OrthographicCamera;
+    this.depthNear = cam.near; this.depthFar = cam.far;
+    this.depthMat.uniforms.uNear.value = cam.near;
+    this.depthMat.uniforms.uFar.value = cam.far;
     const prevClear = new THREE.Color();
     this.renderer.getClearColor(prevClear);
     this.renderer.setClearColor(0xffffff, 1);
@@ -522,7 +645,8 @@ export class Viewport {
     if (s.behind) return false;
     const px = Math.floor((s.x / this.width) * this.depthW);
     const py = Math.floor((1 - s.y / this.height) * this.depthH);
-    const d = s.z * 0.5 + 0.5;
+    const cam = this.cam.camera;
+    const vz = -world.clone().applyMatrix4(cam.matrixWorldInverse).z;
     let maxD = -1;
     for (let oy = -1; oy <= 1; oy++) for (let ox = -1; ox <= 1; ox++) {
       const x = px + ox, y = py + oy;
@@ -532,12 +656,10 @@ export class Viewport {
       const sd = (b[i] * 65536 + b[i + 1] * 256 + b[i + 2]) / 16777215;
       if (sd > maxD) maxD = sd;
     }
-    if (maxD < 0) return true;
-    // compare in linear view depth to get a scale-independent tolerance
-    if (this.cam.ortho) return d <= maxD + tolerance;
-    const lin = (z: number) => { const n = this.cam.persp.near, f = this.cam.persp.far; const ndc = z * 2 - 1; return (2 * n * f) / (f + n - ndc * (f - n)); };
-    const ld = lin(d), ls = lin(maxD);
-    return ld <= ls + Math.max(ls * 0.01, 1e-3);
+    if (maxD < 0 || maxD >= 1) return true; // off-buffer or touching background (silhouette)
+    const surf = this.depthNear + maxD * (this.depthFar - this.depthNear);
+    const ref = this.cam.ortho ? this.cam.distance : Math.max(surf, 0);
+    return vz <= surf + Math.max(ref * 0.01, 1e-3) + tolerance;
   }
 
   objectMatrix(o: SceneObject): THREE.Matrix4 {
@@ -616,3 +738,10 @@ function makeChecker(): THREE.Texture {
 }
 
 export function v3(p: V3) { return new THREE.Vector3(p[0], p[1], p[2]); }
+
+function segDist2D(px: number, py: number, ax: number, ay: number, bx: number, by: number) {
+  const dx = bx - ax, dy = by - ay;
+  const l2 = dx * dx + dy * dy;
+  const t = l2 > 1e-9 ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / l2)) : 0;
+  return Math.hypot(px - (ax + dx * t), py - (ay + dy * t));
+}

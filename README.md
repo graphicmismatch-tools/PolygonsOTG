@@ -13,10 +13,11 @@ It runs as an Android app (Capacitor) and, from the same code, in any modern bro
 ### Object mode
 - **Primitives:** cube, plane, grid, circle, UV sphere, ico sphere, quad sphere, cylinder, cone, torus, capsule, pyramid, tube/pipe, stairs and single vertex.
 - **Reference images:** Add mesh → Reference image places an unlit image plane you can model over. Its opacity is set in the material.
+- **Orientation gizmo:** the X/Y/Z axes in the corner of the 3D view follow the camera. Tap an axis to look along it, tap the one facing you to flip to the opposite side, and drag the gizmo to orbit.
 - **Transforms:** move, rotate and scale with a gizmo or a drag-anywhere tool. There are X/Y/Z axis locks, typed values and snapping.
 - **Object tools:** duplicate, delete, join, apply transform, set origin, and flat/smooth shading.
 - **Properties panel:** an outliner, numeric location, rotation and scale fields, a modifier stack and a material. The material has a Respite-style colour picker, roughness, metalness, opacity, unlit shading and an image texture (a loaded file or a painted texture).
-- **Modifiers:** Mirror, Subdivision Surface, Array, Solidify, Simple Deform (twist, bend, taper, stretch), Smooth, Wave, Remesh and Decimate. The light ones update live while you drag their sliders. They can be reordered and applied.
+- **Modifiers:** Mirror, Subdivision Surface, Array, Solidify, Simple Deform (twist, bend, taper, stretch), Smooth, Wave, Armature, Remesh and Decimate. The light ones update live while you drag their sliders. They can be reordered and applied.
 
 ### Edit mode (vertex / edge / face)
 - **Selecting:** tap, box, edge loop, edge ring, linked, grow, shrink, invert and all/none. You can drag vertices directly, and X-ray lets you select through the mesh.
@@ -34,7 +35,19 @@ It runs as an Android app (Capacitor) and, from the same code, in any modern bro
 - **Split view:** the 3D edit view next to a 2D UV editor.
 - **Unwrapping:** seam-based LSCM conformal unwrap, smart UV project, and projection from view, cube, cylinder or sphere, plus island packing.
 - **UV editing:** move, rotate and scale (with axis lock), flip, rotate 90°, weld, align, fit to 0–1, and island selection.
-- **Textures:** a checker preview and image textures. You can export the UV layout as a PNG.
+- **Pins & live unwrap:** pin UV points (red squares). Unwrap then solves each island around its pins and leaves it in place instead of repacking it: 2+ pins shape the island, 1 pin anchors it. With Live unwrap on, dragging pinned points re-solves their island every frame, and marking or clearing seams in Edit mode re-unwraps the affected islands where they are.
+- **Stretch display:** colours UV faces by distortion, blue (none) to red. Angle shows shape distortion (how far each face is from a conformal map); Area shows faces that got more or less than their share of the texture. The mean is shown with a legend.
+- **Textures:** a checker preview and image textures.
+- **UV layout export (texture guide):** Menu → Export → UV layout, or the image menu in UV mode. It saves the 0–1 UV square as PNG (512 to 4K) or SVG, so you can paint a texture over it in any image editor. A live preview shows the options: transparent, white or black background; black, white or grey lines in three widths; faces filled grey or one colour per island; seams in red; an optional 8×8 grid. It warns when a layout makes a poor guide: no UVs yet, faces outside the square, overlapping islands or faces with no UV area. It also notes Mirror modifiers that share UVs and how much of the square the islands use.
+
+### Rigging & weights
+- **Armatures:** Add → Armature. In Edit mode, bone joints act like vertices (tap, box select, drag, move/rotate/scale). Extrude (E) grows a child bone from the selected joint. You can also add, subdivide and delete bones, and symmetrize from +X to −X (Name.L → Name.R). The panel lists the bone hierarchy and edits each bone's name, parent, roll and whether it deforms the mesh.
+- **Binding:** select the mesh and the armature, then use Rig → Bind. It adds an Armature modifier and, optionally, automatic weights (distance to the bones, smoothed across the surface). Rig → Bind with empty groups leaves the weights for you to paint.
+- **Pose mode:** tap a bone to select it, or drag a bone to rotate it about its joint. R/G/S work too, with axis locks and typed values. Clear the pose of selected bones or the whole rig. Bound meshes deform live in Object and Pose mode.
+- **Weight mode:** paint one bone's group (blue 0 → red 1) with draw, add, subtract and smooth brushes, with pen pressure and .L/.R X symmetry. Also: automatic weights, assign or remove the Edit-mode selection, mirror, normalize, and clear group.
+- **Inverse kinematics:** in the bone panel, "Add IK + target bone" creates a control bone at the tip. Moving it bends the chain (choose its length, or up to the root). An optional pole bone sets which way the chain bends, with an extra pole angle. IK is solved with FABRIK and only changes bone rotations.
+- **Animation:** the Pose-mode timeline scrubs, plays (looping) and steps between keys. ◆ keys the selected bones at the current frame (all bones when none are selected), and auto-key keys every confirmed pose change. Keys ease in and out by default; linear and constant (stepped) are available per key. Each armature can hold several actions (clips) with their own frame range and fps: create, duplicate, rename, switch and delete them from the film button.
+- **Weights follow edits:** extrude, inset, loop cut, bevel, subdivide, knife and the rest interpolate weights for new vertices. Mirror and Subdivision modifiers carry them through, and remesh and decimate transfer them to the new mesh.
 
 ### Paint (texture painting and image editor)
 - **Views:** paint on the 3D model, on the flat texture, or both side by side. The 2D view has a UV wireframe overlay, a pixel grid, a tiled preview and a tile grid.
@@ -64,7 +77,8 @@ Settings → Performance caps the 3D render resolution and turns anti-aliasing o
 
 ### Files
 - **Import:** OBJ, glTF/GLB and STL.
-- **Export:** OBJ (with UVs and normals), GLB (with materials and textures), STL and PNG screenshots.
+- **Export:** OBJ (with UVs and normals), GLB (with materials and textures, skinned meshes, the skeleton and every action as an animation clip), STL and PNG screenshots. OBJ and STL use the current pose.
+- **Export check:** before saving, the app lists what the chosen format would lose or change (rigs and colours in OBJ/STL, wire edges, unweighted vertices, more than 4 bone influences, a pose that isn't keyed) and asks before going ahead.
 - **Projects:** saved as `.potg` files, with autosave on the device.
 - **On Android**, exports open the share sheet: choose "Save to Files" or any app.
 
@@ -87,7 +101,7 @@ Settings → Performance caps the 3D render resolution and turns anti-aliasing o
 - **Transform tools** work without a keyboard. Tap Move, Rotate, Scale or Extrude, then drag anywhere; repeated drags add up. Lock to an axis with the X/Y/Z chips (or N for the face normal), type an exact value, then tap ✓.
 - **Parametric tools** (inset, bevel, loop cut, subdivide, remesh and others) show −/+ steppers. You can also drag in the view to adjust them.
 - **Long-press any icon** to see its name. A long-press never runs the tool. Hovering with a pen or mouse also shows the name.
-- **Palm rejection (Auto):** once a pen is seen, fingers only move the view and the pen does all the editing.
+- **Palm rejection (Auto):** once a pen is seen, fingers only move the view and the pen does all the editing. It only applies inside the 3D and UV views: toolbar buttons, menus and the panel take finger taps even while a palm rests on the screen or the pen is down.
 - **Touch acts like a pen:** this toggle is for styluses the system reports as a finger. With it on, one touch edits exactly like a pen and two fingers navigate.
 - **Menu → Stylus & touch test** shows live what your pen and fingers report: type, pressure, tilt, buttons and contact size.
 - **Blender keys** work with a keyboard attached: Tab, G/R/S then X/Y/Z, E, I, Ctrl+B, K, O, Ctrl+R, M, F, J, L, U, A, X, Shift+D, 1/2/3 and Numpad 1/3/5/7.
@@ -95,8 +109,8 @@ Settings → Performance caps the 3D render resolution and turns anti-aliasing o
 ### Appearance
 Go to *Menu → Settings → Appearance* and pick a hue and tint (tint 0 gives neutral grey). Functional colours stay fixed: the X/Y/Z axes, red for destructive actions and seams, and the orange viewport selection.
 
-### Tablet note: Lenovo Idea Tab Pro + Tab Pen Plus
-On this tablet, the pen stopped working while an earlier custom WebView build of the app was maximised. It only came back in a floating window, or after turning the screen off and on. Rebuilding the Android shell as a stock Capacitor project fixed it. The shell now uses the same Capacitor versions and setup as the [Respite](https://github.com/graphicmismatch/respite) pixel editor, which already worked on that tablet. **Keep the `android/` project close to the Capacitor template** if you change it.
+### Android shell
+The Android app is a stock Capacitor project. Some stylus drivers stop delivering pen input to a customised, maximised WebView while still working in the stock Capacitor activity, so **keep the `android/` project close to the Capacitor template** if you change it.
 
 ---
 
@@ -120,9 +134,10 @@ The debug APK installs directly by sideloading or with `adb install`. Add a rele
 ```
 src/
   core/      mesh (n-gons, wire edges, seams, selection), edit ops, bevel, primitives,
-             modifiers, remesh, decimate, dynamic topology, UV unwrap/packing, scene, undo
+             modifiers, remesh, decimate, dynamic topology, UV unwrap/packing, scene, undo,
+             armatures (bones, pose evaluation) and skinning (weights, auto weights)
   render/    three.js viewport, GPU geometry builder, edit overlays, picking, gizmo
-  modes/     transform sessions, sculpt brushes, UV editor, texture painter
+  modes/     transform sessions, sculpt brushes, weight paint, UV editor, texture painter
   paint/     layered image documents, brush engine, fills/shapes/gradients,
              adjustments, 3D dab projection, canvas texture store, 2D texture editor
   input.ts   unified pointer gestures for touch / pen / mouse
@@ -131,10 +146,10 @@ src/
              theme, stylus test
   io/        OBJ / GLB / STL import and export, file access (Capacitor or browser)
 android/     Capacitor 8 Android project (stock BridgeActivity)
-tests/       vitest tests for the geometry kernel, modifiers, bevel, remesh, decimate and painting
+tests/       vitest tests for the geometry kernel, modifiers, bevel, remesh, decimate, rigging and painting
 ```
 
-The modelling kernel is plain TypeScript with no rendering dependency. three.js is only used for display.
+The modelling kernel is plain TypeScript with no rendering dependency. three.js is used for display, and its matrix maths for bone transforms.
 
 ## Limitations
 - Remeshing discards UVs and seams, so re-unwrap afterwards. The voxel grid is capped at about 3M points.
@@ -142,6 +157,10 @@ The modelling kernel is plain TypeScript with no rendering dependency. three.js 
 - LSCM unwrapping needs seams on closed shapes. Closed parts without seams fall back to smart projection.
 - Bevel needs edges with faces on both sides. Corners where three or more bevelled edges meet get a flat patch.
 - The knife cuts in straight lines from edge to edge.
+- GLB export keeps the 4 strongest bones per vertex (glTF's limit). Vertices without weights are bound to the root bone. Animations are sampled at every frame (which bakes IK and easing), so files grow with clip length.
+- Only armatures are animated: object transforms, shape keys and materials can't be keyed yet.
+- Automatic weights use distance to the bones, not heat diffusion: check thin parts that sit close to other bones (fingers, arms near the torso) and touch them up in Weight mode.
+- Meshes follow an armature through the Armature modifier, not object parenting: moving the armature object doesn't move a bound mesh in rest pose.
 - Edit mode stays responsive up to a few tens of thousands of faces on current tablets.
 - 3D painting tests the brush against every front-facing triangle near it, so very dense meshes (hundreds of thousands of faces) paint slowly. Paint a lower-resolution mesh, or paint in the 2D view.
 - Textures are limited to 4096 px on a side and 24 layers. Very large layered textures use a lot of memory on phones.

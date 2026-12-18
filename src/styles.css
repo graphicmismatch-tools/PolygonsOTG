@@ -92,7 +92,7 @@ input { font: inherit; color: inherit; }
 .view3d.hidden + .viewuv.hidden + .viewpaint { border: 0; }
 
 /* ---------------------------------------------------------------- floating edit bar */
-.editbar { position: absolute; top: 6px; left: 6px; right: 58px; display: flex; flex-wrap: wrap; gap: 0; pointer-events: none; z-index: 3; }
+.editbar { position: absolute; top: 6px; left: 6px; right: 108px; display: flex; flex-wrap: wrap; gap: 0; pointer-events: none; z-index: 3; }
 .editbar > * { pointer-events: auto; margin: 0 -1px -1px 0; }
 .chip { min-height: 36px; min-width: 38px; padding: 0 8px; background: var(--bg2); border: 1px solid var(--rule); display: inline-flex; align-items: center; justify-content: center; gap: 6px; color: var(--fg); }
 .chip.on { background: var(--accent); color: var(--on-accent); border-color: var(--accent); position: relative; z-index: 1; }
@@ -272,7 +272,7 @@ input.hue-slider::-webkit-slider-thumb, input.tint-slider::-webkit-slider-thumb 
 .input-summary .ok { color: var(--y); }
 .input-summary .bad { color: var(--danger); }
 
-/* ---------------------------------------------------------------- colour picker (Respite-style) */
+/* ---------------------------------------------------------------- colour picker */
 .cp { display: flex; flex-direction: column; gap: 6px; margin: 4px 0 8px; }
 .cp-head { display: flex; align-items: center; gap: 6px; }
 .cp-swatch { width: 34px; height: 34px; border: 1px solid var(--rule); flex: none; }
@@ -306,3 +306,29 @@ select.select { height: 32px; background: var(--bg); color: var(--fg); border: 1
 .outliner.layers { max-height: 260px; }
 .anchor-grid { display: grid; grid-template-columns: repeat(3, 40px); gap: 0; margin: 4px 0 8px; }
 .anchor-grid .segbtn { height: 36px; margin: 0 -1px -1px 0; }
+/* ---------------------------------------------------------------- timeline */
+.timeline { position: absolute; left: 0; right: 0; bottom: 19px; z-index: 3; display: flex; align-items: center; background: var(--bg2); border-top: 1px solid var(--rule); }
+.timeline .chip { border-width: 0 1px 0 0; min-height: 40px; }
+.tl-track { position: relative; flex: 1; min-width: 80px; height: 40px; margin: 0 14px; touch-action: none; cursor: ew-resize; }
+.tl-track::before { content: ''; position: absolute; left: 0; right: 0; top: 50%; border-top: 1px solid var(--rule); }
+.tl-tick { position: absolute; top: 50%; width: 9px; height: 9px; margin: -5px 0 0 -5px; transform: rotate(45deg); background: var(--accent2); border: 1px solid var(--bg); pointer-events: none; }
+.tl-mark { position: absolute; top: 4px; bottom: 4px; width: 1px; background: var(--rule2); pointer-events: none; }
+.tl-head { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--accent); pointer-events: none; }
+.tl-head span { position: absolute; top: 1px; left: 4px; font-size: 10px; color: var(--accent); font-variant-numeric: tabular-nums; }
+.tl-range { font-size: 10px; color: var(--fg3); padding: 0 6px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.timeline input.num { width: 5ch; height: 40px; border-width: 0 1px 0 0; }
+.tl-action { padding: 0 10px; max-width: 14ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.warnlist { margin: 0; padding-left: 18px; }
+.warnlist li { margin: 6px 0; }
+.warnlist li.info { color: var(--fg2); }
+
+/* ---------------------------------------------------------------- uv layout export */
+.uvl-top { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-start; }
+.uvl-top > div { flex: 1; min-width: 240px; }
+.uvl-preview { width: 260px; height: 260px; flex: none; border: 1px solid var(--rule); background-color: #d9d9d9; background-image: linear-gradient(45deg, #bbb 25%, transparent 25%, transparent 75%, #bbb 75%), linear-gradient(45deg, #bbb 25%, transparent 25%, transparent 75%, #bbb 75%); background-size: 16px 16px; background-position: 0 0, 8px 8px; }
+@media (max-width: 560px) { .uvl-preview { width: 100%; height: auto; aspect-ratio: 1; } }
+
+/* ---------------------------------------------------------------- orientation gizmo */
+.view canvas.viewgizmo { position: absolute; inset: auto; top: 6px; right: 6px; z-index: 3; touch-action: none; cursor: grab; border-radius: 50%; }
+.view canvas.viewgizmo:active { cursor: grabbing; }
+@media (max-width: 700px) { .editbar { right: 88px; } }
