@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { LineSegments2 } from 'three/examples/jsm/lines/LineSegments2.js';
 import { LineSegmentsGeometry } from 'three/examples/jsm/lines/LineSegmentsGeometry.js';
 import { LineMaterial } from 'three/examples/jsm/lines/LineMaterial.js';
-import { Scene, SceneObject, evalContext, armatureKey } from '../core/scene';
+import { Scene, SceneObject, evalContext, dependencyKey } from '../core/scene';
 import { evalArmature, boneLength, constraintKey } from '../core/armature';
 import { weightColor } from '../core/skin';
 import { Mesh, parseKey } from '../core/mesh';
@@ -292,7 +292,7 @@ export class Viewport {
     // armature deformation is shown in object / pose mode only: edits and painting happen on the rest shape
     const mods = useMods ? o.modifiers.filter((m) => m.enabled && !(editing && (HEAVY_MODIFIERS.includes(m.type) || m.type === 'armature'))) : [];
     const heavy = mods.some((m) => HEAVY_MODIFIERS.includes(m.type));
-    const modsKey = JSON.stringify(mods) + (mods.some((m) => m.type === 'armature') ? armatureKey(scene, o) : '');
+    const modsKey = JSON.stringify(mods) + (mods.some((m) => m.type === 'armature' || m.type === 'boolean') ? dependencyKey(scene, o) : '');
     const key = `${modsKey}|${o.smooth}`;
     // display geometry
     if (!mods.length) {
@@ -353,7 +353,9 @@ export class Viewport {
     mat.wireframe = this.settings.wireframe && !editing;
 
     // object-mode selection outline
-    const showOutline = !o.armature && (mode === 'object' && scene.selected.has(o.id) || (this.settings.wireframe && !editing));
+    const wireOnly = o.display === 'wire' && !editing;
+    v.display.visible = !wireOnly;
+    const showOutline = !o.armature && (mode === 'object' && scene.selected.has(o.id) || (this.settings.wireframe && !editing) || wireOnly);
     if (showOutline) {
       const okey = `${v.displayKey}|${o.mesh.version}`;
       if (!v.outline || v.outlineKey !== okey) {
@@ -573,6 +575,7 @@ export class Viewport {
   pickObject(scene: Scene, x: number, y: number): { obj: SceneObject; point: THREE.Vector3; distance: number } | null {
     const rc = this.ray(x, y);
     let best: { obj: SceneObject; point: THREE.Vector3; distance: number } | null = null;
+    let wireBest: { obj: SceneObject; point: THREE.Vector3; distance: number } | null = null;
     for (const o of scene.objects) {
       if (!o.visible) continue;
       const v = this.views.get(o.id);
@@ -589,7 +592,9 @@ export class Viewport {
         continue;
       }
       const hits = rc.intersectObject(v.display, false);
-      if (hits.length && (!best || hits[0].distance < best.distance)) best = { obj: o, point: hits[0].point, distance: hits[0].distance };
+      // wire-displayed objects (cutters) only win where no solid surface is hit
+      if (hits.length && o.display === 'wire') { if (!wireBest || hits[0].distance < wireBest.distance) wireBest = { obj: o, point: hits[0].point, distance: hits[0].distance }; }
+      else if (hits.length && (!best || hits[0].distance < best.distance)) best = { obj: o, point: hits[0].point, distance: hits[0].distance };
       // wire-only / point-only objects: pick by projected vertices
       if (!o.mesh.faces.length) {
         const mw = v.group.matrixWorld;
@@ -599,7 +604,7 @@ export class Viewport {
         }
       }
     }
-    return best;
+    return best ?? wireBest;
   }
 
   /** Raycast the edit cage of an object. */
@@ -638,7 +643,7 @@ export class Viewport {
     }
     this.depthScene.clear();
     for (const v of this.views.values()) {
-      if (!v.obj.visible) continue;
+      if (!v.obj.visible || (!v.display.visible && !v.cage)) continue;
       const geo = v.cage?.geometry ?? v.built?.geometry;
       if (!geo) continue;
       v.depthMesh.geometry = geo;

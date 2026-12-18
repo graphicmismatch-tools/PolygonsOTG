@@ -6,8 +6,9 @@ import { mergeByDistance } from './ops';
 import { flipName } from './armature';
 import { deformMesh } from './skin';
 import type { Matrix4 } from 'three';
+import { boolean as csgBoolean, BoolOp } from './csg';
 
-export type ModifierType = 'mirror' | 'subsurf' | 'remesh' | 'decimate' | 'armature' | 'array' | 'solidify' | 'deform' | 'smooth' | 'wave';
+export type ModifierType = 'mirror' | 'subsurf' | 'remesh' | 'decimate' | 'armature' | 'array' | 'solidify' | 'deform' | 'smooth' | 'wave' | 'boolean';
 export type DeformMode = 'twist' | 'bend' | 'taper' | 'stretch';
 
 /** Modifiers too slow to re-run on every edit (deferred while dragging, hidden in edit mode). */
@@ -52,13 +53,17 @@ export interface Modifier {
   amount?: number;
   /** wave: wavelength */
   width?: number;
-  /** armature: id of the armature object that deforms this mesh */
+  /** armature: id of the armature object that deforms this mesh; boolean: id of the operand object */
   target?: string;
+  /** boolean: operation with the target object */
+  boolOp?: BoolOp;
 }
 
 /** Scene access the armature modifier needs: mesh-space skin matrices of an armature object. */
 export interface EvalContext {
   skin(targetId: string): Map<string, Matrix4> | null;
+  /** Boolean operand: another object's evaluated mesh and the matrix into this object's space. */
+  operand?(targetId: string): { mesh: Mesh; matrix: Matrix4 } | null;
 }
 
 export function newModifier(type: ModifierType, mesh?: Mesh): Modifier {
@@ -74,6 +79,7 @@ export function newModifier(type: ModifierType, mesh?: Mesh): Modifier {
     case 'smooth': return { id, type, enabled: true, amount: 0.5, iterations: 4 };
     case 'wave': return { id, type, enabled: true, axis: 0, amount: 0.1, width: 1 };
     case 'armature': return { id, type, enabled: true, target: '' };
+    case 'boolean': return { id, type, enabled: true, target: '', boolOp: 'difference' };
   }
 }
 
@@ -87,6 +93,11 @@ export function evaluate(base: Mesh, mods: Modifier[], ctx?: EvalContext): Mesh 
     if (mod.type === 'armature') {
       const skin = mod.target && ctx ? ctx.skin(mod.target) : null;
       if (skin) m = deformMesh(m, skin);
+      continue;
+    }
+    if (mod.type === 'boolean') {
+      const o = mod.target && ctx?.operand ? ctx.operand(mod.target) : null;
+      if (o && o.mesh.faces.length) m = csgBoolean(m, o.mesh, mod.boolOp ?? 'difference', { matrix: o.matrix });
       continue;
     }
     if (mod.type === 'mirror') m = mirror(m, mod.axis ?? 0, mod.mergeDist ?? 0.001);

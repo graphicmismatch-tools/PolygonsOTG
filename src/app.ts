@@ -1,5 +1,6 @@
 import * as THREE from 'three';
-import { Scene, SceneObject, evalContext, meshToArmature } from './core/scene';
+import { Scene, SceneObject, evalContext, meshToArmature, objMatrix } from './core/scene';
+import { boolean as csgBoolean, slice as csgSlice, BoolOp, BOOL_LABEL, nonManifoldEdges, meshVolume, meshArea } from './core/csg';
 import * as rig from './core/armature';
 import * as rigT from './core/rigTemplates';
 import { makePreset, PresetId } from './core/animPresets';
@@ -1292,6 +1293,171 @@ export class App {
     this.scene.selected = new Set([a.id]);
     this.scene.activeId = a.id;
     this.changed();
+  }
+
+  /* ================================================================ CAD: booleans, slicing */
+  /** Selected mesh objects other than the active one (boolean operands / cutters). */
+  boolOperands(): SceneObject[] {
+    const a = this.active;
+    return this.selectedObjects().filter((o) => o !== a && !o.armature && o.mesh.faces.length > 0);
+  }
+
+  /** Mesh of an object with its modifiers applied (what you see). */
+  private evaluatedMesh(o: SceneObject): Mesh {
+    return o.modifiers.some((m) => m.enabled) ? evaluate(o.mesh, o.modifiers, evalContext(this.scene, o)) : o.mesh;
+  }
+
+  /**
+   * Destructive boolean: the active object is cut / merged with every other
+   * selected mesh object. Cutters are deleted, hidden or kept as wireframes.
+   */
+  booleanObjects(op: BoolOp, cutters: 'delete' | 'hide' | 'wire' = 'delete') {
+    if (this.mode !== 'object') this.setMode('object');
+    const a = this.active;
+    const label = BOOL_LABEL[op];
+    if (!a || a.armature || !a.mesh.faces.length) { this.status('Select the cutters, then the object to cut last (it becomes active)', 4000); return; }
+    const others = this.boolOperands();
+    if (!others.length) { this.status(`${label}: also select the object(s) to ${op === 'union' ? 'merge with' : op === 'difference' ? 'cut away' : 'intersect with'} ${a.name}`, 4000); return; }
+    this.status(`${label}…`, 0);
+    // let the busy hint paint before the (possibly long) computation
+    setTimeout(() => {
+      this.record(`Boolean ${label}`);
+      const t0 = performance.now();
+      const inv = objMatrix(a).invert();
+      const open = [a, ...others].filter((o) => nonManifoldEdges(o === a ? o.mesh : this.evaluatedMesh(o)) > 0).map((o) => o.name);
+      let m = a.mesh;
+      for (const o of others) m = csgBoolean(m, this.evaluatedMesh(o), op, { matrix: inv.clone().multiply(objMatrix(o)) });
+      a.mesh = m;
+      m.changed();
+      for (const o of others) {
+        if (cutters === 'delete') this.scene.remove(o.id);
+        else if (cutters === 'hide') o.visible = false;
+        else o.display = 'wire';
+      }
+      this.scene.selected = new Set([a.id]);
+      this.scene.activeId = a.id;
+      this.changed();
+      const ms = Math.round(performance.now() - t0);
+      this.status(`${label}: ${m.faces.length} faces · ${ms} ms${open.length ? ` · ${open.join(', ')} ${open.length > 1 ? 'are' : 'is'} not closed, so the result may have holes` : ''}`, open.length ? 7000 : 3500);
+    }, 30);
+  }
+
+  /** Non-destructive boolean: Boolean modifiers on the active object, one per other selected object (shown as wireframe cutters). */
+  addBooleanModifier(op: BoolOp) {
+    if (this.mode !== 'object') this.setMode('object');
+    const a = this.active;
+    if (!a || a.armature) { this.status('Select the cutters, then the object to cut last (it becomes active)', 4000); return; }
+    const others = this.boolOperands();
+    this.record(`Add Boolean ${BOOL_LABEL[op]}`);
+    if (!others.length) { a.modifiers.push({ ...newModifier('boolean'), boolOp: op }); this.changed(); this.status('Boolean modifier added: pick its object in the Modifiers panel', 4000); return; }
+    for (const o of others) {
+      a.modifiers.push({ ...newModifier('boolean'), boolOp: op, target: o.id });
+      if (op !== 'union') o.display = 'wire';
+    }
+    this.scene.selected = new Set([a.id, ...others.map((o) => o.id)]);
+    this.changed();
+    this.status(`Live ${BOOL_LABEL[op].toLowerCase()}: move, rotate or edit ${others.length > 1 ? 'the cutters' : others[0].name} and ${a.name} updates. Apply the modifier to make it permanent.`, 5000);
+  }
+
+  /** Bounding-box size of an object's mesh in its own space (before object scale). */
+  extents(o: SceneObject): V3 {
+    if (!o.mesh.verts.length) return [0, 0, 0];
+    const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+    for (const p of o.mesh.verts) for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], p[k]); hi[k] = Math.max(hi[k], p[k]); }
+    return [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+  }
+
+  /** World-space size, surface area and (for closed meshes) volume of the active object, with modifiers. */
+  measure() {
+    const a = this.active;
+    if (!a || a.armature) return;
+    const m = this.evaluatedMesh(a).clone();
+    const M = objMatrix(a);
+    m.verts = m.verts.map((p) => { const v = v3(p).applyMatrix4(M); return [v.x, v.y, v.z] as V3; });
+    m.changed();
+    const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+    for (const p of m.verts) for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], p[k]); hi[k] = Math.max(hi[k], p[k]); }
+    const f = (x: number) => (Math.abs(x) >= 100 ? x.toFixed(1) : Math.abs(x) >= 1 ? x.toFixed(3) : x.toPrecision(3));
+    const open = nonManifoldEdges(m);
+    const size = m.verts.length ? `${f(hi[0] - lo[0])} × ${f(hi[1] - lo[1])} × ${f(hi[2] - lo[2])}` : '—';
+    this.status(`${a.name}: ${size} · area ${f(meshArea(m))}${open ? ` · not closed (${open} open edge${open === 1 ? '' : 's'}), no volume` : ` · volume ${f(Math.abs(meshVolume(m)))} · watertight`}`, 8000);
+  }
+
+  setObjectDisplay(o: SceneObject, display: 'solid' | 'wire') {
+    this.record('Display');
+    o.display = display;
+    this.changed();
+  }
+
+  /** Cut the active object with a plane along one of its axes (live parameters). */
+  sliceObject() {
+    if (this.mode !== 'object' && !this.isEditLike) this.setMode('object');
+    const a = this.active;
+    if (!a || a.armature || !a.mesh.faces.length) { this.status('Slice needs a mesh object'); return; }
+    let kept = '';
+    const params: ParamDef[] = [
+      { name: 'Axis X/Y/Z', value: 1, min: 0, max: 2, step: 1, drag: 0.02, int: true },
+      { name: 'Position', value: 0, min: -1, max: 1, step: 0.05, drag: 0.004 },
+      { name: 'Keep both/+/−', value: 0, min: 0, max: 2, step: 1, drag: 0.02, int: true },
+      { name: 'Fill cut', value: 1, min: 0, max: 1, step: 1, drag: 0.02, int: true },
+    ];
+    this.startParamOp('Slice', params, (m, v) => {
+      const ax = v[0] as 0 | 1 | 2;
+      let lo = Infinity, hi = -Infinity;
+      for (const p of m.verts) { lo = Math.min(lo, p[ax]); hi = Math.max(hi, p[ax]); }
+      const at = (lo + hi) / 2 + v[1] * (hi - lo) / 2;
+      const n: V3 = [0, 0, 0]; n[ax] = 1;
+      const { above, below } = csgSlice(m, n, at, v[3] === 1);
+      if (v[2] === 1) { kept = 'upper part'; return above; }
+      if (v[2] === 2) { kept = 'lower part'; return below; }
+      kept = 'both parts';
+      return joinMeshes(above, below);
+    }, { report: (m) => `Slice: kept ${kept} · ${m.faces.length} faces${kept === 'both parts' ? ' · Separate parts splits them into objects' : ''}` });
+  }
+
+  /** Split the active object(s) into one object per connected part. */
+  separateParts() {
+    if (this.mode !== 'object') this.setMode('object');
+    const objs = this.selectedObjects().filter((o) => !o.armature && o.mesh.faces.length);
+    if (!objs.length) { this.status('Select a mesh object'); return; }
+    this.record('Separate parts');
+    let made = 0;
+    for (const o of objs) {
+      const parts = meshParts(o.mesh);
+      if (parts.length < 2) continue;
+      o.mesh = parts[0];
+      for (const p of parts.slice(1)) {
+        const c = new SceneObject(this.scene.uniqueName(o.name.replace(/\.\d+$/, '')), p);
+        c.position = [...o.position] as V3; c.rotation = [...o.rotation] as V3; c.scale = [...o.scale] as V3;
+        c.material = { ...o.material }; c.smooth = o.smooth;
+        c.modifiers = o.modifiers.filter((m) => m.type !== 'boolean').map((m) => ({ ...m, id: Math.random().toString(36).slice(2, 9) }));
+        this.scene.add(c, false);
+        this.scene.selected.add(c.id);
+        made++;
+      }
+    }
+    if (!made) { this.history.cancelLast(); this.status('Nothing to separate: each object is one connected part'); return; }
+    this.changed();
+    this.status(`Separated ${made} part${made === 1 ? '' : 's'} into new objects`);
+  }
+
+  /** Edit mode: boolean between the selected faces (operand) and the rest of the mesh. */
+  editBoolean(op: BoolOp) {
+    const a = this.editObj;
+    if (!a || this.armGuard()) return;
+    const m = a.mesh;
+    if (!m.selF.size || m.selF.size === m.faces.length) { this.status('Select the faces of the cutting part (e.g. a joined or duplicated shape), not all faces', 4000); return; }
+    this.record(`Boolean ${BOOL_LABEL[op]} (edit)`);
+    const cut = m.clone(), base = m.clone();
+    cut.faces = cut.faces.filter((_, i) => m.selF.has(i));
+    base.faces = base.faces.filter((_, i) => !m.selF.has(i));
+    for (const x of [cut, base]) { x.looseEdges = []; x.clearSelection(); x.changed(); x.cleanup(); }
+    const r = csgBoolean(base, cut, op);
+    r.clearSelection();
+    a.mesh = r;
+    r.changed();
+    this.changed();
+    this.status(`${BOOL_LABEL[op]}: ${r.faces.length} faces`);
   }
 
   /** Apply object transform into mesh vertices. */
@@ -2610,4 +2776,40 @@ function closestOnSegment(o: THREE.Vector3, d: THREE.Vector3, A: THREE.Vector3, 
   if (Math.abs(den) < 1e-12) return 0.5;
   const t = (b * e - c * dd) / den;
   return Math.max(0, Math.min(1, t));
+}
+
+/** Two meshes side by side in one (no welding). */
+function joinMeshes(a: Mesh, b: Mesh): Mesh {
+  const m = a.clone();
+  const off = m.verts.length;
+  if (b.groups.length) {
+    const gmap = b.groups.map((g) => m.groupIndex(g, true));
+    while (m.vw.length < off) m.vw.push([]);
+    for (let i = 0; i < b.verts.length; i++) m.vw[off + i] = b.weightsOf(i).map(([g, w]) => [gmap[g], w]);
+  }
+  for (const p of b.verts) m.verts.push([p[0], p[1], p[2]]);
+  for (const f of b.faces) m.faces.push({ v: f.v.map((x) => x + off), uv: f.uv.map((u) => [u[0], u[1]]) });
+  m.changed();
+  return m;
+}
+
+/** Split a mesh into its connected parts (faces sharing vertices). */
+function meshParts(src: Mesh): Mesh[] {
+  const parent = src.verts.map((_, i) => i);
+  const find = (x: number): number => { while (parent[x] !== x) { parent[x] = parent[parent[x]]; x = parent[x]; } return x; };
+  for (const f of src.faces) for (let i = 1; i < f.v.length; i++) { const a = find(f.v[0]), b = find(f.v[i]); if (a !== b) parent[a] = b; }
+  for (const [a, b] of src.looseEdges) { const x = find(a), y = find(b); if (x !== y) parent[x] = y; }
+  const comp = new Map<number, number[]>();
+  src.faces.forEach((f, i) => { const r = find(f.v[0]); (comp.get(r) ?? comp.set(r, []).get(r)!).push(i); });
+  if (comp.size < 2) return [src];
+  return [...comp.values()].map((fs) => {
+    const m = src.clone();
+    const keep = new Set(fs);
+    m.faces = m.faces.filter((_, i) => keep.has(i));
+    m.looseEdges = [];
+    m.clearSelection();
+    m.changed();
+    m.cleanup();
+    return m;
+  });
 }

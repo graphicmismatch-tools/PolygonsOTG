@@ -77,6 +77,8 @@ const ICONS: Record<string, IconDef> = {
   shading: { d: 'M12 3a9 9 0 100 18 9 9 0 000-18z', fill: 'M12 3a9 9 0 010 18z' },
   apply: { d: 'M4 4h16v16H4zM8 12l3 3 5-6' },
   origin: { d: 'M12 2v6M12 16v6M2 12h6M16 12h6', solid: dot(12, 12, 2.4) },
+  boolean: { d: 'M3 3h12v12H3zM9 9h12v12H9z', fill: 'M9 9h6v6H9z' },
+  slice: { d: 'M5 6h14v14H5zM2 13h20', fill: 'M5 13h14v7H5z' },
   // edit tools
   extrude: { d: 'M4 15h16v5H4zM12 12V3M8 7l4-4 4 4', fill: 'M4 15h16v5H4z' },
   inset: { d: 'M3 3h18v18H3zM3 3l5 5M21 3l-5 5M3 21l5-5M21 21l-5-5', fill: 'M8 8h8v8H8z' },

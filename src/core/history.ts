@@ -35,7 +35,7 @@ function snapObject(o: SceneObject) {
   return {
     id: o.id, name: o.name, mesh: o.mesh.clone(),
     position: [...o.position] as V3, rotation: [...o.rotation] as V3, scale: [...o.scale] as V3,
-    smooth: o.smooth, visible: o.visible,
+    smooth: o.smooth, visible: o.visible, display: o.display,
     modifiers: o.modifiers.map((m) => ({ ...m })),
     material: { ...o.material },
     armature: o.armature ? cloneArmature(o.armature) : null,
@@ -99,6 +99,7 @@ export class History {
       obj.scale = [...data.scale] as V3;
       obj.smooth = data.smooth;
       obj.visible = data.visible;
+      obj.display = data.display;
       obj.modifiers = data.modifiers.map((m) => ({ ...m }));
       obj.material = { ...data.material };
       obj.armature = data.armature ? cloneArmature(data.armature) : null;

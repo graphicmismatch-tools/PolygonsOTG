@@ -1,6 +1,6 @@
 import { Mesh, MeshJSON } from './mesh';
 import * as THREE from 'three';
-import { Modifier, EvalContext } from './modifiers';
+import { Modifier, EvalContext, evaluate } from './modifiers';
 import { V3 } from './vec';
 import { ImageDoc, ImageDocMeta } from '../paint/imageDoc';
 import { Armature, armatureFromJSON, cloneArmature, constraintKey } from './armature';
@@ -42,6 +42,8 @@ export class SceneObject {
   material: Material = defaultMaterial();
   /** Set for armature objects: `mesh` then holds the bone joints (see core/armature). */
   armature: Armature | null = null;
+  /** Viewport display: 'wire' draws edges only (boolean cutters, helpers) and leaves it out of default exports. */
+  display: 'solid' | 'wire' = 'solid';
 
   constructor(name: string, mesh: Mesh) {
     this.name = name;
@@ -55,6 +57,7 @@ export class SceneObject {
       smooth: this.smooth, visible: this.visible,
       modifiers: this.modifiers.map((m) => ({ ...m })), material: { ...this.material },
       ...(this.armature ? { armature: cloneArmature(this.armature) } : {}),
+      ...(this.display !== 'solid' ? { display: this.display } : {}),
     };
   }
 
@@ -69,6 +72,7 @@ export class SceneObject {
     o.modifiers = (j.modifiers ?? []).map((m) => ({ ...m }));
     o.material = { ...defaultMaterial(), ...(j.material ?? {}) };
     if (j.armature) o.armature = armatureFromJSON(j.armature);
+    if (j.display === 'wire') o.display = 'wire';
     return o;
   }
 }
@@ -85,6 +89,7 @@ export interface SceneObjectJSON {
   modifiers: Modifier[];
   material: Material;
   armature?: Armature;
+  display?: 'solid' | 'wire';
 }
 
 export interface SceneJSON {
@@ -165,13 +170,21 @@ export function meshToArmature(meshObj: SceneObject, armObj: SceneObject): THREE
   return objMatrix(armObj).invert().multiply(objMatrix(meshObj));
 }
 
-/** Context for evaluating `obj`'s modifier stack inside `scene` (armature deformation). */
-export function evalContext(scene: Scene, obj: SceneObject): EvalContext {
+/** Context for evaluating `obj`'s modifier stack inside `scene` (armature deformation, boolean operands). */
+export function evalContext(scene: Scene, obj: SceneObject, depth = 0): EvalContext {
   return {
     skin: (id) => {
       const a = scene.byId(id);
       if (!a?.armature) return null;
       return meshSpaceSkin(a.mesh, a.armature, meshToArmature(obj, a));
+    },
+    operand: (id) => {
+      const t = scene.byId(id);
+      if (!t || t === obj || t.armature) return null;
+      // operands can carry their own modifiers (even booleans, a few levels deep; cycles stop there)
+      const mods = depth < 3 ? t.modifiers : t.modifiers.filter((m) => m.type !== 'boolean');
+      const mesh = mods.some((m) => m.enabled) ? evaluate(t.mesh, mods, evalContext(scene, t, depth + 1)) : t.mesh;
+      return { mesh, matrix: objMatrix(obj).invert().multiply(objMatrix(t)) };
     },
   };
 }
@@ -184,6 +197,19 @@ export function armatureKey(scene: Scene, obj: SceneObject): string {
     const a = scene.byId(m.target);
     if (!a?.armature) { k += '|none'; continue; }
     k += `|${a.mesh.version}|${a.position}|${a.rotation}|${a.scale}|${obj.position}|${obj.rotation}|${obj.scale}|` + a.armature.bones.map((b) => `${b.name}:${b.parent}:${b.roll}:${b.deform}:${b.pose.rot}:${b.pose.loc}:${b.pose.scale}:${constraintKey(b)}`).join(';');
+  }
+  return k;
+}
+
+/** Cache key covering everything outside `obj` its modifier stack reads (armatures, boolean operands). */
+export function dependencyKey(scene: Scene, obj: SceneObject, depth = 0): string {
+  let k = armatureKey(scene, obj);
+  for (const m of obj.modifiers) {
+    if (m.type !== 'boolean' || !m.enabled || !m.target) continue;
+    const t = scene.byId(m.target);
+    if (!t || t === obj || t.armature) { k += '|nob'; continue; }
+    k += `|b${t.id}:${t.mesh.version}:${t.position}:${t.rotation}:${t.scale}:${obj.position}:${obj.rotation}:${obj.scale}:${JSON.stringify(t.modifiers)}`;
+    if (depth < 3) k += `[${dependencyKey(scene, t, depth + 1)}]`;
   }
   return k;
 }

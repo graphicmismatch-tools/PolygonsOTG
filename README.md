@@ -16,13 +16,15 @@ It runs as an Android app (Capacitor) and, from the same code, in any modern bro
 - **Orientation gizmo:** the X/Y/Z axes in the corner of the 3D view follow the camera. Tap an axis to look along it, tap the one facing you to flip to the opposite side, and drag the gizmo to orbit.
 - **Transforms:** move, rotate and scale with a gizmo or a drag-anywhere tool. There are X/Y/Z axis locks, typed values and snapping.
 - **Object tools:** duplicate, delete, join, apply transform, set origin, and flat/smooth shading.
+- **Booleans / CAD:** union, difference (minus) and intersect between objects. Select the cutters, then the object to cut last; the cutters can be deleted, hidden or kept as wireframes. A **Boolean modifier** keeps the operation live, so moving, rotating or editing a cutter re-cuts the object straight away. Results are watertight and tidy: fragments of each original face are merged back into quads and n-gons, collinear points are dissolved, and UVs and vertex weights carry over. The cost follows the size of the intersection, so a hole through an 8k-face sphere takes about half a second.
+- **Slice, parts and measuring:** slice an object with an X/Y/Z plane at any position, keep either half or both, and cap the cut. Separate parts splits loose pieces into objects. Measure reports the world size, surface area and volume (and whether the mesh is watertight). The panel's Size row sets exact dimensions, and wireframe display turns any object into a see-through helper that default exports leave out.
 - **Properties panel:** an outliner, numeric location, rotation and scale fields, a modifier stack and a material. The material has a Respite-style colour picker, roughness, metalness, opacity, unlit shading and an image texture (a loaded file or a painted texture).
-- **Modifiers:** Mirror, Subdivision Surface, Array, Solidify, Simple Deform (twist, bend, taper, stretch), Smooth, Wave, Armature, Remesh and Decimate. The light ones update live while you drag their sliders. They can be reordered and applied.
+- **Modifiers:** Mirror, Subdivision Surface, Array, Solidify, Simple Deform (twist, bend, taper, stretch), Smooth, Wave, Boolean, Armature, Remesh and Decimate. The light ones update live while you drag their sliders. They can be reordered and applied.
 
 ### Edit mode (vertex / edge / face)
 - **Selecting:** tap, box, edge loop, edge ring, linked, grow, shrink, invert and all/none. You can drag vertices directly, and X-ray lets you select through the mesh.
 - **Modelling:** extrude (region, edges or a lone vertex), inset, loop cut and slide (multiple cuts), bevel (edges or vertices, rounded with segments) and knife. Also subdivide, connect vertices, merge (at centre or by distance), fill, bridge edge loops, and delete or dissolve.
-- **Mesh tools:** duplicate, separate, split, smooth, spin (lathe), poke faces, shrink/fatten, randomize, triangulate, flip and recalculate normals, and snap to X = 0.
+- **Mesh tools:** duplicate, separate, split, smooth, spin (lathe), poke faces, shrink/fatten, randomize, triangulate, flip and recalculate normals, snap to X = 0, slice, and boolean with selection (the selected faces cut or merge with the rest of the mesh).
 - **Editing aids:** proportional editing (smooth, sphere, linear, sharp or constant falloff, with the radius adjustable live), X-mirror editing and snapping.
 
 ### Sculpt mode
@@ -139,7 +141,7 @@ The debug APK installs directly by sideloading or with `adb install`. Add a rele
 ```
 src/
   core/      mesh (n-gons, wire edges, seams, selection), edit ops, bevel, primitives,
-             modifiers, remesh, decimate, dynamic topology, UV unwrap/packing, scene, undo,
+             modifiers, booleans / slicing (csg), remesh, decimate, dynamic topology, UV unwrap/packing, scene, undo,
              armatures (bones, pose evaluation) and skinning (weights, auto weights)
   render/    three.js viewport, GPU geometry builder, edit overlays, picking, gizmo
   modes/     transform sessions, sculpt brushes, weight paint, UV editor, texture painter
@@ -151,7 +153,7 @@ src/
              theme, stylus test
   io/        OBJ / GLB / STL import and export, file access (Capacitor or browser)
 android/     Capacitor 8 Android project (stock BridgeActivity)
-tests/       vitest tests for the geometry kernel, modifiers, bevel, remesh, decimate, rigging and painting
+tests/       vitest tests for the geometry kernel, modifiers, booleans, bevel, remesh, decimate, rigging and painting
 ```
 
 The modelling kernel is plain TypeScript with no rendering dependency. three.js is used for display, and its matrix maths for bone transforms.
@@ -172,6 +174,7 @@ The modelling kernel is plain TypeScript with no rendering dependency. three.js 
 - Spin uses the object origin as its pivot.
 - Auto-rig expects the character to stand on the ground, face +Z and be roughly symmetric about X = 0. Automatic weights are distance-based, so tight spots (armpits, fingers) may need touching up in Weight mode.
 - There is no foot-roll or spline-spine rig, and the IK chains are two bones long.
+- Booleans expect closed (watertight) operands; open meshes give a result with holes, and the app warns when an operand isn't closed. Solids that touch only along an edge give a non-manifold edge there, as in other modellers. Where coplanar faces of the two operands merge, the n-gon keeps each side's UVs at its corners, so re-unwrap if the texture matters there.
 
 ## References
 - Botsch & Kobbelt, *A Remeshing Approach to Multiresolution Modeling* (2004): isotropic remeshing.

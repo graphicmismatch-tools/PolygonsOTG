@@ -36,7 +36,7 @@ const MODES: { id: AppMode; label: string; icon: string }[] = [
 /** Modes offered for armature objects. */
 const ARM_MODES: AppMode[] = ['object', 'edit', 'pose'];
 
-const MOD_NAMES: Record<string, string> = { mirror: 'Mirror', subsurf: 'Subdivision', remesh: 'Remesh', decimate: 'Decimate', array: 'Array', solidify: 'Solidify', deform: 'Simple deform', smooth: 'Smooth', wave: 'Wave', armature: 'Armature' };
+const MOD_NAMES: Record<string, string> = { mirror: 'Mirror', subsurf: 'Subdivision', remesh: 'Remesh', decimate: 'Decimate', array: 'Array', solidify: 'Solidify', deform: 'Simple deform', smooth: 'Smooth', wave: 'Wave', armature: 'Armature', boolean: 'Boolean' };
 
 const BRUSH_ICONS: Record<string, string> = {
   draw: 'brushDraw', clay: 'brushClay', inflate: 'brushInflate', smooth: 'brushSmooth',
@@ -223,7 +223,8 @@ export class UI {
   private exportTargets(): SceneObject[] {
     const app = this.app;
     const sel = app.selectedObjects();
-    return sel.length ? sel : app.scene.objects.filter((o) => o.visible);
+    // with nothing selected, wireframe helpers (boolean cutters) stay out of the file
+    return sel.length ? sel : app.scene.objects.filter((o) => o.visible && o.display !== 'wire');
   }
 
   private async saveProject() {
@@ -381,6 +382,36 @@ export class UI {
     return b;
   }
 
+  /** Object-mode boolean & CAD helpers. Active object = the one being cut; other selected objects = cutters. */
+  private booleanItems(): MenuItem[] {
+    const app = this.app;
+    const a = app.active;
+    const n = app.boolOperands().length;
+    const ready = !!a && !a.armature && n > 0;
+    const hint = ready ? `${a!.name} ⟵ ${n} object${n > 1 ? 's' : ''}` : 'select cutters, then target';
+    const apply = (op: 'union' | 'difference' | 'intersect') => (): MenuItem[] => [
+      { label: 'Delete cutters', action: () => app.booleanObjects(op, 'delete') },
+      { label: 'Keep cutters as wireframe', action: () => app.booleanObjects(op, 'wire') },
+      { label: 'Hide cutters', action: () => app.booleanObjects(op, 'hide') },
+    ];
+    return [
+      { label: 'Difference (minus)', hint, disabled: !ready, action: () => app.booleanObjects('difference'), submenu: ready ? apply('difference') : undefined },
+      { label: 'Union (add)', hint, disabled: !ready, action: () => app.booleanObjects('union'), submenu: ready ? apply('union') : undefined },
+      { label: 'Intersect (common)', hint, disabled: !ready, action: () => app.booleanObjects('intersect'), submenu: ready ? apply('intersect') : undefined },
+      { separator: true, label: '' },
+      { label: 'Live boolean (modifier)', hint: 'stays editable', disabled: !a || !!a.armature, submenu: () => [
+        { label: 'Difference', action: () => app.addBooleanModifier('difference') },
+        { label: 'Union', action: () => app.addBooleanModifier('union') },
+        { label: 'Intersect', action: () => app.addBooleanModifier('intersect') },
+      ] },
+      { separator: true, label: '' },
+      { label: 'Slice', hint: 'cut with an axis plane', disabled: !a || !!a.armature, action: () => app.sliceObject() },
+      { label: 'Separate parts', hint: 'one object per piece', action: () => app.separateParts() },
+      { label: 'Measure', hint: 'size · area · volume', disabled: !a || !!a.armature, action: () => app.measure() },
+      { label: 'Display as wireframe', checked: a?.display === 'wire', disabled: !a || !!a.armature, action: () => a && app.setObjectDisplay(a, a.display === 'wire' ? 'solid' : 'wire') },
+    ];
+  }
+
   private remeshItems(): MenuItem[] {
     const app = this.app;
     return [
@@ -416,6 +447,10 @@ export class UI {
           this.btn('duplicate', 'Duplicate', () => app.duplicateObjects()),
           this.btn('join', 'Join into active', () => app.joinObjects()),
           this.btn('trash', 'Delete', () => app.deleteObjects(), { cls: 'danger' }),
+        ),
+        this.group(
+          this.menuBtn('boolean', 'Boolean / CAD', () => this.booleanItems()),
+          this.btn('slice', 'Slice with a plane', () => app.sliceObject()),
         ),
         this.group(
           this.menuBtn('shading', 'Shading', () => [{ label: 'Flat', action: () => app.setShading(false) }, { label: 'Smooth', action: () => app.setShading(true) }]),
@@ -535,6 +570,12 @@ export class UI {
             { separator: true, label: '' },
             { label: 'Duplicate', action: () => app.duplicateElements() },
             { label: 'Separate to object', action: () => app.separate() },
+            { label: 'Boolean with selection', hint: 'selected faces = cutter', submenu: () => [
+              { label: 'Difference', hint: 'rest − selected', action: () => app.editBoolean('difference') },
+              { label: 'Union', action: () => app.editBoolean('union') },
+              { label: 'Intersect', action: () => app.editBoolean('intersect') },
+            ] },
+            { label: 'Slice', hint: 'cut with an axis plane', action: () => app.sliceObject() },
             { label: 'Split (disconnect)', action: () => app.splitSel() },
             { label: 'Smooth vertices', action: () => app.smooth() },
             { label: 'Spin (lathe)', hint: 'sweep edges around an axis', action: () => app.spin() },
@@ -1079,6 +1120,10 @@ export class UI {
         vec('Location', () => a.position, (v) => (a.position = v)),
         vec('Rotation°', () => a.rotation, (v) => (a.rotation = v), deg, rad),
         vec('Scale', () => a.scale, (v) => (a.scale = v)),
+        a.armature ? null : vec('Size', () => { const e = app.extents(a); return [e[0] * Math.abs(a.scale[0]), e[1] * Math.abs(a.scale[1]), e[2] * Math.abs(a.scale[2])]; }, (v) => {
+          const e = app.extents(a);
+          a.scale = a.scale.map((s, i) => (e[i] > 1e-9 && v[i] > 0 ? Math.sign(s || 1) * v[i] / e[i] : s)) as V3;
+        }),
         h('div', { class: 'row' },
           h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: a.smooth, onchange: (e: Event) => app.setShading((e.target as HTMLInputElement).checked) }), 'Smooth shading'),
         ),
@@ -1113,6 +1158,18 @@ export class UI {
             h('div', { class: 'row seg' }, h('span', { class: 'vlabel' }, 'Rig'), arms.length ? arms.map((ar) => h('button', { class: `segbtn${md.target === ar.id ? ' on' : ''}`, onclick: () => { app.record('Armature target'); md.target = ar.id; app.changed(); } }, ar.name)) : h('span', { class: 'note' }, 'no armature in scene')),
             h('div', { class: 'note' }, `${a.mesh.groups.length} vertex group${a.mesh.groups.length === 1 ? '' : 's'} · deforms in Object & Pose mode`),
           );
+        } else if (md.type === 'boolean') {
+          const cands = app.scene.objects.filter((o) => o !== a && !o.armature && o.mesh.faces.length);
+          const t = md.target ? app.scene.byId(md.target) : null;
+          body = h('div', {},
+            h('div', { class: 'row seg' }, h('span', { class: 'vlabel' }, 'Op'), ([['difference', 'Minus'], ['union', 'Union'], ['intersect', 'Intersect']] as const).map(([v, l]) =>
+              h('button', { class: `segbtn${(md.boolOp ?? 'difference') === v ? ' on' : ''}`, onclick: () => { app.record('Boolean operation'); md.boolOp = v; app.changed(); } }, l))),
+            h('div', { class: 'row seg wrap' }, h('span', { class: 'vlabel' }, 'Object'), cands.length ? cands.map((o) =>
+              h('button', { class: `segbtn${md.target === o.id ? ' on' : ''}`, onclick: () => { app.record('Boolean object'); md.target = o.id; if ((md.boolOp ?? 'difference') !== 'union') o.display = 'wire'; app.changed(); } }, o.name)) : h('span', { class: 'note' }, 'add another mesh object')),
+            t ? h('div', { class: 'row' },
+              h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: t.display === 'wire', onchange: (e: Event) => app.setObjectDisplay(t, (e.target as HTMLInputElement).checked ? 'wire' : 'solid') }), `Show ${t.name} as wire`),
+              h('button', { class: 'tiny', onclick: () => { app.scene.selected = new Set([t.id]); app.scene.activeId = t.id; app.changed(); } }, 'Select')) : null,
+          );
         } else if (md.type === 'remesh' || md.type === 'decimate') body = this.heavyModifierBody(md);
         else body = this.shapeModifierBody(md);
         return h('div', { class: 'mod' }, head, body);
@@ -1128,6 +1185,7 @@ export class UI {
         { label: 'Smooth', hint: 'relax vertices', action: () => app.addModifier('smooth') },
         { label: 'Wave', hint: 'sine displacement', action: () => app.addModifier('wave') },
         { label: 'Armature', hint: 'bind via Rig menu', action: () => app.addModifier('armature') },
+        { label: 'Boolean', hint: 'union / minus / intersect', action: () => app.addBooleanModifier('difference') },
       ], 'Add modifier') }, '+ Add modifier');
       const evalFaces = app.vp.view(a.id)?.evalMesh?.faces.length;
       const resultRow = a.modifiers.some((m) => m.enabled) && evalFaces !== undefined
@@ -1495,7 +1553,11 @@ export class UI {
       ['Paint: pixel art', 'Turn on Pixel art for a crisp pixel grid; the pixel pencil has pixel-perfect lines and dither'],
       ['Paint: layers', 'Layers button on the rail: blend modes, opacity, alpha lock, merge, reorder'],
       ['Paint keys', 'B brush · P pencil · E eraser · G fill · I picker · S smudge · L line · U rect · O ellipse · D gradient · M select · V move · X swap colours · [ ] size · Esc deselect'],
-      ['Modifiers', 'Mirror, Subdivision, Array, Solidify, Simple deform, Smooth, Wave, Remesh, Decimate; ↑ reorders'],
+      ['Modifiers', 'Mirror, Subdivision, Array, Solidify, Simple deform, Smooth, Wave, Boolean, Remesh, Decimate; ↑ reorders'],
+      ['Booleans (CAD)', 'Select the cutter(s), then the object to cut last · Boolean menu (two squares) → Difference / Union / Intersect, or Live boolean to keep it editable (cutters turn into wireframes you can still move)'],
+      ['Slice / parts', 'Slice button cuts along X/Y/Z at any position, keeps either half or both, caps the cut · Separate parts splits pieces into objects · Measure shows size, area and volume'],
+      ['Edit-mode boolean', 'Mesh tools → Boolean with selection: the selected faces cut (or merge with) the rest of the mesh'],
+      ['Size', 'Object panel → Size sets exact dimensions (scales the object)'],
       ['Spin / poke', 'Edit → Mesh tools. Spin sweeps the selected edges around the object origin (lathe)'],
       ['Auto-rig', 'Select a character → Rig → Auto-rig: pick Human / Quadruped / Bird / Snake / Tentacle / Prop; it fits, adds IK controls and binds'],
       ['Rig controls', 'Pose mode panel: IK/FK per limb (snaps), mirror posing, copy / paste flipped pose, animation presets (walk, run, idle, jump, wave…)'],
