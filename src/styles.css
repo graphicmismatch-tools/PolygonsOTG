@@ -85,8 +85,11 @@ input { font: inherit; color: inherit; }
 .view { position: relative; flex: 1; min-width: 0; overflow: hidden; touch-action: none; }
 .view canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 .view canvas.overlay { pointer-events: none; }
-.viewuv { border-left: 1px solid var(--rule); }
-@media (orientation: portrait) { .workspace { flex-direction: column; } .viewuv { border-left: 0; border-top: 1px solid var(--rule); } }
+.viewuv, .viewpaint { border-left: 1px solid var(--rule); }
+.viewpaint { cursor: crosshair; }
+@media (orientation: portrait) { .workspace { flex-direction: column; } .viewuv, .viewpaint { border-left: 0; border-top: 1px solid var(--rule); } }
+/* paint mode, image-only layout: the image view takes the whole workspace */
+.view3d.hidden + .viewuv.hidden + .viewpaint { border: 0; }
 
 /* ---------------------------------------------------------------- floating edit bar */
 .editbar { position: absolute; top: 6px; left: 6px; right: 58px; display: flex; flex-wrap: wrap; gap: 0; pointer-events: none; z-index: 3; }
@@ -284,3 +287,16 @@ input.hue-slider::-webkit-slider-thumb, input.tint-slider::-webkit-slider-thumb 
 .cp-chip { width: 26px; height: 26px; border: 1px solid var(--rule); padding: 0; }
 .cp-chip.on { outline: 2px solid var(--fg); outline-offset: 1px; position: relative; z-index: 1; }
 .cp-add { display: grid; place-items: center; background: var(--bg); color: var(--fg2); }
+
+/* ---------------------------------------------------------------- texture paint */
+.chip.colorchip { width: 40px; padding: 3px; position: relative; background-image: linear-gradient(45deg, #888 25%, transparent 25%, transparent 75%, #888 75%), linear-gradient(45deg, #888 25%, #bbb 25%, #bbb 75%, #888 75%); background-size: 10px 10px; background-position: 0 0, 5px 5px; }
+.chip.colorchip .swatch-fill { display: block; width: 100%; height: 100%; min-height: 28px; border: 1px solid var(--bg); }
+.chip.colorchip.second { width: 30px; }
+.chip.colorchip.second .swatch-fill { min-height: 20px; }
+.chip-text { font-size: 11px; }
+select.select { height: 32px; background: var(--bg); color: var(--fg); border: 1px solid var(--rule); font: inherit; padding: 0 4px; }
+.row.tight { gap: 0; }
+.row.tight .iconbtn { border: 1px solid var(--rule2); margin-right: -1px; }
+.outliner.layers { max-height: 260px; }
+.anchor-grid { display: grid; grid-template-columns: repeat(3, 40px); gap: 0; margin: 4px 0 8px; }
+.anchor-grid .segbtn { height: 36px; margin: 0 -1px -1px 0; }

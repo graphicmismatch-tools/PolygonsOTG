@@ -8,7 +8,7 @@ import { evaluate, HEAVY_MODIFIERS } from '../core/modifiers';
 import { buildGeometry, refreshGeometry, BuiltGeometry } from './geometry';
 import { V3 } from '../core/vec';
 
-export type AppMode = 'object' | 'edit' | 'sculpt' | 'uv';
+export type AppMode = 'object' | 'edit' | 'sculpt' | 'uv' | 'paint';
 
 export interface ViewSettings {
   xray: boolean;
@@ -97,6 +97,7 @@ class ObjectView {
   faceSel: THREE.Mesh | null = null;
   overlayKey = '';
   textureKey = '';
+  unlit = false;
   depthMesh: THREE.Mesh;
 
   constructor(public obj: SceneObject, depthMat: THREE.Material) {
@@ -155,13 +156,17 @@ export class Viewport {
   private checkerTex: THREE.Texture;
   private textureCache = new Map<string, THREE.Texture>();
   onAfterRender: () => void = () => {};
+  /** Runs right before each frame (e.g. to upload painted texture regions). */
+  onBeforeRender: () => void = () => {};
+  /** Resolves an object's paintable image to a texture. */
+  imageTexture: (o: SceneObject) => THREE.Texture | null = () => null;
   mode: AppMode = 'object';
   /** Set while a transform / stroke is running: heavy modifiers aren't re-evaluated. */
   deferHeavy = false;
   settings: ViewSettings = { xray: false, wireframe: false, showModifiersInEdit: true, checker: false, showGrid: true };
 
-  constructor(public canvas: HTMLCanvasElement) {
-    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false, preserveDrawingBuffer: false, powerPreference: 'high-performance' });
+  constructor(public canvas: HTMLCanvasElement, opts: { antialias?: boolean } = {}) {
+    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: opts.antialias ?? true, alpha: false, preserveDrawingBuffer: false, powerPreference: 'high-performance' });
     this.renderer.setClearColor(0x3a3b41);
     this.scene3.add(new THREE.HemisphereLight(0xffffff, 0x404048, 1.6));
     this.headlight = new THREE.DirectionalLight(0xffffff, 1.6);
@@ -224,6 +229,7 @@ export class Viewport {
   };
 
   render() {
+    this.onBeforeRender();
     this.cam.update();
     const cam = this.cam.camera;
     this.headlight.position.copy(cam.position).add(new THREE.Vector3().setFromMatrixColumn(cam.matrixWorld, 1).multiplyScalar(this.cam.distance * 0.5));
@@ -261,7 +267,8 @@ export class Viewport {
     v.group.scale.set(...o.scale);
     v.group.updateMatrixWorld(true);
     const isActive = scene.activeId === o.id;
-    const editing = isActive && (mode === 'edit' || mode === 'uv' || mode === 'sculpt');
+    const editing = isActive && (mode === 'edit' || mode === 'uv' || mode === 'sculpt' || mode === 'paint');
+    const meshEditing = isActive && (mode === 'edit' || mode === 'uv');
     const useMods = !(editing && (mode === 'sculpt' || !this.settings.showModifiersInEdit));
     const mods = useMods ? o.modifiers.filter((m) => m.enabled && !(editing && HEAVY_MODIFIERS.includes(m.type))) : [];
     const heavy = mods.some((m) => HEAVY_MODIFIERS.includes(m.type));
@@ -293,18 +300,28 @@ export class Viewport {
     mat.color.set(o.material.color);
     mat.roughness = o.material.roughness;
     mat.metalness = o.material.metalness;
-    const texKey = this.settings.checker && (mode === 'uv' || mode === 'edit') ? 'checker' : o.material.texture ?? '';
-    if (v.textureKey !== texKey) {
+    const imgTex = o.material.image ? this.imageTexture(o) : null;
+    const useChecker = this.settings.checker && (mode === 'uv' || mode === 'edit') && isActive;
+    const texKey = useChecker ? 'checker' : imgTex ? `img:${imgTex.uuid}` : o.material.texture ?? '';
+    const unlit = !!o.material.unlit;
+    if (v.textureKey !== texKey || v.unlit !== unlit) {
       v.textureKey = texKey;
-      mat.map = texKey === 'checker' ? this.checkerTex : texKey ? this.getTexture(texKey) : null;
-      if (texKey === 'checker') mat.color.set('#ffffff');
+      v.unlit = unlit;
+      mat.map = texKey === 'checker' ? this.checkerTex : imgTex ? imgTex : texKey ? this.getTexture(texKey) : null;
+      mat.emissiveMap = unlit ? mat.map : null;
       mat.needsUpdate = true;
     }
-    if (texKey === 'checker') mat.color.set('#ffffff');
-    const xray = editing && mode !== 'sculpt' && this.settings.xray;
-    mat.transparent = xray;
-    mat.opacity = xray ? 0.35 : 1;
-    mat.depthWrite = !xray;
+    if (mat.map) mat.color.set('#ffffff');
+    if (unlit) { mat.emissive.set(mat.map ? '#ffffff' : o.material.color); mat.color.set('#000000'); mat.roughness = 1; mat.metalness = 0; }
+    else mat.emissive.set('#000000');
+    const xray = meshEditing && this.settings.xray;
+    const opacity = Math.max(0, Math.min(1, o.material.opacity ?? 1));
+    const blend = !!mat.map && !!o.material.blendAlpha && !o.material.alphaClip;
+    mat.transparent = xray || opacity < 1 || blend;
+    mat.opacity = xray ? 0.35 : opacity;
+    mat.depthWrite = !xray && opacity >= 1 && !blend;
+    const clip = o.material.alphaClip ? 0.5 : 0;
+    if (mat.alphaTest !== clip) { mat.alphaTest = clip; mat.needsUpdate = true; }
     mat.wireframe = this.settings.wireframe && !editing;
 
     // object-mode selection outline
@@ -329,7 +346,7 @@ export class Viewport {
     } else if (v.outline) v.outline.visible = false;
 
     // edit overlays
-    if (editing && mode !== 'sculpt') this.syncOverlay(v, xray);
+    if (meshEditing) this.syncOverlay(v, xray);
     else if (v.points) v.disposeOverlay();
 
     // cage geometry used for picking / depth
@@ -459,10 +476,11 @@ export class Viewport {
   pickDisplay(obj: SceneObject, x: number, y: number) {
     const v = this.views.get(obj.id);
     if (!v) return null;
+    if (!v.group.visible) return null;
     const hits = this.ray(x, y).intersectObject(v.display, false);
     if (!hits.length) return null;
     const inv = v.group.matrixWorld.clone().invert();
-    return { point: hits[0].point, local: hits[0].point.clone().applyMatrix4(inv), face: v.built ? v.built.triFace[hits[0].faceIndex ?? 0] : -1 };
+    return { point: hits[0].point, local: hits[0].point.clone().applyMatrix4(inv), face: v.built ? v.built.triFace[hits[0].faceIndex ?? 0] : -1, uv: hits[0].uv ?? null, distance: hits[0].distance };
   }
 
   /** Render a depth buffer of edit cages (or display meshes) for occlusion tests. */

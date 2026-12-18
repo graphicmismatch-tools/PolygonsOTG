@@ -1,6 +1,7 @@
 import { Mesh, MeshJSON } from './mesh';
 import { Modifier } from './modifiers';
 import { V3 } from './vec';
+import { ImageDoc, ImageDocMeta } from '../paint/imageDoc';
 
 export interface Material {
   color: string;
@@ -8,9 +9,19 @@ export interface Material {
   texture: string | null;
   roughness: number;
   metalness: number;
+  /** Id of a paintable image (layered texture) in Scene.images, or null. Takes precedence over `texture`. */
+  image?: string | null;
+  /** Shadeless display (reference images). */
+  unlit?: boolean;
+  /** Overall opacity (reference images). */
+  opacity?: number;
+  /** Cut out texels with alpha below 50% (leaves, fences, sprites). */
+  alphaClip?: boolean;
+  /** Blend texture alpha smoothly (instead of clipping). */
+  blendAlpha?: boolean;
 }
 
-export const defaultMaterial = (): Material => ({ color: '#c8ccd4', texture: null, roughness: 0.75, metalness: 0 });
+export const defaultMaterial = (): Material => ({ color: '#c8ccd4', texture: null, roughness: 0.75, metalness: 0, image: null, unlit: false, opacity: 1 });
 
 let idCounter = 0;
 export const newId = () => `o${Date.now().toString(36)}${(idCounter++).toString(36)}`;
@@ -74,12 +85,28 @@ export interface SceneJSON {
   objects: SceneObjectJSON[];
   active: string | null;
   selected: string[];
+  /** Paintable images (pixel data is stored separately: IndexedDB for autosave, PNGs in project files). */
+  images?: ImageDocMeta[];
 }
 
 export class Scene {
   objects: SceneObject[] = [];
   activeId: string | null = null;
   selected = new Set<string>();
+  /** Paintable images by id. */
+  images = new Map<string, ImageDoc>();
+
+  /** The paintable image of an object's material, if any. */
+  imageOf(o: SceneObject | null): ImageDoc | null {
+    const id = o?.material.image;
+    return id ? this.images.get(id) ?? null : null;
+  }
+
+  /** Images used by at least one object. */
+  usedImages(): ImageDoc[] {
+    const ids = new Set(this.objects.map((o) => o.material.image).filter((x): x is string => !!x));
+    return [...this.images.values()].filter((d) => ids.has(d.id));
+  }
 
   get active(): SceneObject | null {
     return this.objects.find((o) => o.id === this.activeId) ?? null;
@@ -106,12 +133,16 @@ export class Scene {
   }
 
   toJSON(): SceneJSON {
-    return { format: 'polygons-otg', version: 1, objects: this.objects.map((o) => o.toJSON()), active: this.activeId, selected: [...this.selected] };
+    return { format: 'polygons-otg', version: 1, objects: this.objects.map((o) => o.toJSON()), active: this.activeId, selected: [...this.selected], images: this.usedImages().map((d) => d.meta()) };
   }
 
-  load(j: SceneJSON) {
+  /** Load a scene; `layerData` supplies pixels for each image layer id. */
+  load(j: SceneJSON, layerData: (layerId: string) => Uint8ClampedArray | null | undefined = () => null) {
     this.objects = j.objects.map((o) => SceneObject.fromJSON(o));
     this.activeId = j.active;
     this.selected = new Set(j.selected ?? []);
+    this.images = new Map();
+    for (const m of j.images ?? []) { try { this.images.set(m.id, ImageDoc.fromMeta(m, layerData)); } catch { /* skip broken image */ } }
+    for (const o of this.objects) if (o.material.image && !this.images.has(o.material.image)) o.material.image = null;
   }
 }

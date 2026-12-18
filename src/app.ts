@@ -15,7 +15,9 @@ import { bevel as bevelOp } from './core/bevel';
 import { remesh, RemeshMode, RemeshInfo, defaultRemeshSize } from './core/remesh';
 import { decimate, DecimateMode, unsubdivide } from './core/decimate';
 import { SculptStroke, BrushSettings, defaultBrush } from './modes/sculpt';
-import { kvGet, kvSet } from './io/files';
+import { kvGet, kvSet, kvDel, kvKeys } from './io/files';
+import { Painter } from './modes/paint';
+import { PAINT_TOOLS } from './modes/paint';
 
 export type SelOp = 'set' | 'add' | 'sub';
 export type EditTool = 'select' | 'loopcut' | 'knife';
@@ -77,9 +79,20 @@ export class App {
   private autosaveTimer = 0;
   /** Set by the UV editor when present. */
   uvRedraw: () => void = () => {};
+  /** Set by the 2D texture editor when present. */
+  paintRedraw: () => void = () => {};
+  painter: Painter;
+  /** Cap on the 3D view's pixel ratio (performance setting). */
+  maxDpr = 2;
+  /** Layer versions already written to IndexedDB (incremental autosave). */
+  private savedLayers = new Map<string, number>();
+  private layerKeysCleaned = false;
 
-  constructor(canvas: HTMLCanvasElement, private overlayCanvas: HTMLCanvasElement, private container: HTMLElement) {
-    this.vp = new Viewport(canvas);
+  constructor(canvas: HTMLCanvasElement, private overlayCanvas: HTMLCanvasElement, private container: HTMLElement, opts: { antialias?: boolean } = {}) {
+    this.vp = new Viewport(canvas, opts);
+    this.painter = new Painter(this);
+    this.vp.imageTexture = (o) => { const d = this.scene.imageOf(o); return d ? this.painter.store.texture(d) : null; };
+    this.vp.onBeforeRender = () => this.painter.store.flushAll(this.scene.usedImages());
     this.overlay = overlayCanvas.getContext('2d')!;
     this.history = new History(this.scene, () => this.mode);
     this.history.onChange = () => this.emit('history');
@@ -118,8 +131,22 @@ export class App {
   changed() {
     this.redraw();
     this.emit('change');
+    this.scheduleAutosave();
+  }
+
+  scheduleAutosave(ms = 1500) {
     clearTimeout(this.autosaveTimer);
-    this.autosaveTimer = window.setTimeout(() => this.autosave(), 1500);
+    this.autosaveTimer = window.setTimeout(() => this.autosave(), ms);
+  }
+
+  /**
+   * Texture pixels changed. `structural`: size / layers changed (texture objects are rebuilt).
+   * `notify`: tell the UI and autosave (skipped for the many updates during a stroke).
+   */
+  paintChanged(structural = false, notify = true) {
+    if (structural) this.redraw(); else this.vp.requestRender();
+    this.paintRedraw();
+    if (notify) { this.emit('paint'); this.scheduleAutosave(2500); }
   }
 
   status(text: string, ms = 2500) {
@@ -131,7 +158,7 @@ export class App {
 
   resize() {
     const r = this.container.getBoundingClientRect();
-    const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+    const dpr = Math.min(window.devicePixelRatio || 1, this.maxDpr);
     this.vp.resize(r.width, r.height, dpr);
     this.overlayCanvas.width = Math.round(r.width * dpr);
     this.overlayCanvas.height = Math.round(r.height * dpr);
@@ -145,14 +172,40 @@ export class App {
   get isEditLike() { return this.mode === 'edit' || this.mode === 'uv'; }
 
   /* ================================================================ persistence */
+  private saving = false;
   async autosave() {
-    await kvSet('autosave', this.scene.toJSON());
+    if (this.saving) { this.scheduleAutosave(800); return; }
+    if (this.stroking) { this.scheduleAutosave(800); return; }
+    this.saving = true;
+    try {
+      const json = this.scene.toJSON();
+      // pixels of changed layers only (raw buffers: no PNG encoding on the device)
+      const alive = new Set<string>();
+      for (const d of this.scene.usedImages()) for (const l of d.layers) {
+        alive.add(l.id);
+        if (this.savedLayers.get(l.id) === l.version) continue;
+        await kvSet(`layer:${l.id}`, { w: d.width, h: d.height, data: l.data.slice() });
+        this.savedLayers.set(l.id, l.version);
+      }
+      await kvSet('autosave', json);
+      // forget layers that are gone
+      if (!this.layerKeysCleaned) { this.layerKeysCleaned = true; for (const k of await kvKeys()) if (k.startsWith('layer:')) this.savedLayers.set(k.slice(6), this.savedLayers.get(k.slice(6)) ?? -1); }
+      for (const id of [...this.savedLayers.keys()]) if (!alive.has(id)) { await kvDel(`layer:${id}`); this.savedLayers.delete(id); }
+    } finally { this.saving = false; }
   }
 
   async restore(): Promise<boolean> {
     const j = await kvGet<ReturnType<Scene['toJSON']>>('autosave');
     if (!j || !j.objects) return false;
-    try { this.scene.load(j); } catch { return false; }
+    try {
+      const px = new Map<string, Uint8ClampedArray>();
+      for (const m of j.images ?? []) for (const l of m.layers) {
+        const rec = await kvGet<{ w: number; h: number; data: Uint8ClampedArray }>(`layer:${l.id}`);
+        if (rec?.data) px.set(l.id, rec.data);
+      }
+      this.scene.load(j, (id) => px.get(id));
+      for (const d of this.scene.images.values()) for (const l of d.layers) if (px.has(l.id)) this.savedLayers.set(l.id, l.version);
+    } catch { return false; }
     this.mode = 'object';
     this.history.clear();
     this.changed();
@@ -164,6 +217,7 @@ export class App {
     this.scene.objects = [];
     this.scene.selected.clear();
     this.scene.activeId = null;
+    this.scene.images.clear();
     this.mode = 'object';
     if (withCube) this.scene.add(new SceneObject('Cube', createPrimitive('cube')));
     this.history.clear();
@@ -172,10 +226,10 @@ export class App {
     this.changed();
   }
 
-  loadProject(json: any) {
+  loadProject(json: any, layerData: (id: string) => Uint8ClampedArray | null | undefined = () => null) {
     if (json?.format !== 'polygons-otg') throw new Error('Not a Polygons OTG project');
     this.cancelModal();
-    this.scene.load(json);
+    this.scene.load(json, layerData);
     this.mode = 'object';
     this.history.clear();
     this.emit('mode');
@@ -198,9 +252,9 @@ export class App {
     if (s) { this.afterRestore(); this.status(`Redo ${s.label}`); }
   }
   private afterRestore() {
-    if (this.isEditLike || this.mode === 'sculpt') {
+    if (this.isEditLike || this.mode === 'sculpt' || this.mode === 'paint') {
       const a = this.active;
-      if (!a || (this.mode === 'sculpt' && !a.mesh.faces.length)) this.setMode('object');
+      if (!a || ((this.mode === 'sculpt' || this.mode === 'paint') && !a.mesh.faces.length)) this.setMode('object');
     }
     this.changed();
   }
@@ -221,6 +275,7 @@ export class App {
     if (m !== 'object') {
       if (!a) { this.status('Select an object first'); return; }
       if (m === 'sculpt' && !a.mesh.faces.length) { this.status('Sculpting needs a mesh with faces'); return; }
+      if (m === 'paint' && !a.mesh.faces.length) { this.status('Texture painting needs a mesh with faces'); return; }
       this.scene.selected = new Set([a.id]);
       a.visible = true;
     }
@@ -228,7 +283,9 @@ export class App {
     this.tool = 'select';
     this.preselect = null;
     this.loopPreview = null;
-    if (m === 'uv') this.vp.settings.checker = true;
+    if (m === 'uv') this.vp.settings.checker = !a?.material.image && !a?.material.texture;
+    if (m === 'paint') this.vp.settings.checker = false;
+    this.painter.cursor3d = null;
     this.emit('mode');
     this.changed();
   }
@@ -500,8 +557,18 @@ export class App {
       };
     }
 
-    // 2. sculpt
+    // 2. sculpt / texture paint
     if (this.mode === 'sculpt') return this.beginSculpt(x, y, p);
+    if (this.mode === 'paint') {
+      const h = this.painter.begin3D(x, y, p);
+      if (!h) return null;
+      this.stroking = true;
+      return {
+        move: (mx, my, mp) => h.move(mx, my, mp),
+        end: (ex, ey, ep) => { this.stroking = false; h.end(ex, ey, ep); this.vp.requestRender(); },
+        cancel: () => { this.stroking = false; h.cancel(); this.vp.requestRender(); },
+      };
+    }
 
     // 2b. knife: any single-pointer drag draws a cut line
     if (this.isEditLike && this.tool === 'knife') return this.knifeHandler(x, y, p);
@@ -613,7 +680,7 @@ export class App {
   }
 
   private beginBox(x: number, y: number, p: PInfo): ToolHandler | null {
-    if (this.mode === 'sculpt' || this.modal) return null;
+    if (this.mode === 'sculpt' || this.mode === 'paint' || this.modal) return null;
     if (this.isEditLike && this.tool === 'loopcut') return null;
     this.box = { x0: x, y0: y, x1: x, y1: y };
     const op: SelOp = p.shift ? 'add' : p.ctrl ? 'sub' : this.selOp;
@@ -633,7 +700,7 @@ export class App {
       this.selectObject(hit?.obj ?? null, op);
       return;
     }
-    if (this.mode === 'sculpt') return;
+    if (this.mode === 'sculpt' || this.mode === 'paint') return;
     const a = this.editObj;
     if (!a) return;
     if (this.tool === 'loopcut') {
@@ -647,6 +714,7 @@ export class App {
 
   private onHover(x: number, y: number, p: PInfo | null) {
     this.hover = p && x >= 0 ? { x, y, type: p.type } : null;
+    if (this.mode === 'paint') { this.painter.hover3D(this.hover ? x : -1, y); this.vp.requestRender(); return; }
     // gizmo hot state
     const prevHot = this.gizmo.hot;
     this.gizmo.hot = this.hover && !this.modal ? this.gizmo.hit(x, y, p?.type === 'pen' ? 14 : 12) : null;
@@ -945,6 +1013,15 @@ export class App {
       ctx.stroke();
     }
     // sculpt brush cursor
+    if (this.mode === 'paint' && this.painter.cursor3d && (this.hover || this.stroking)) {
+      const c = this.painter.cursor3d;
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(c.x, c.y, Math.max(2, c.r), 0, Math.PI * 2); ctx.stroke();
+      ctx.strokeStyle = 'rgba(0,0,0,0.6)';
+      ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.arc(c.x, c.y, Math.max(2, c.r) + 1.5, 0, Math.PI * 2); ctx.stroke();
+    }
     if (this.mode === 'sculpt' && this.hover) {
       let r = this.brush.radius;
       ctx.strokeStyle = this.brush.invert !== this.keyInvert ? '#6fb6ff' : '#ffffff';
@@ -1487,6 +1564,16 @@ export class App {
       return;
     }
     if (e.key === 'Tab') { e.preventDefault(); if (this.mode === 'object' || this.mode === 'edit') this.toggleEdit(); else this.setMode('object'); return; }
+    if (this.mode === 'paint' && !ctrl) {
+      const pt = this.painter;
+      if (k === 'x') { pt.swapColors(); return; }
+      if (k === '[' || k === ']') { const o = pt.opts; o.size = Math.max(1, Math.min(512, k === '[' ? (o.size > 4 ? o.size / 1.2 : o.size - 1) : (o.size >= 4 ? o.size * 1.2 : o.size + 1))); o.size = o.size < 8 ? Math.round(o.size) : Math.round(o.size * 10) / 10; pt.saveSettings(); this.emit('paint'); this.vp.requestRender(); this.paintRedraw(); return; }
+      const t = PAINT_TOOLS.find((x) => x.key?.toLowerCase() === k);
+      if (t) { pt.setTool(t.tool); return; }
+      if (e.key === 'Escape') { const d = pt.doc(); if (d?.selection) { d.selection = null; this.paintRedraw(); } return; }
+      if (k === 'f' || e.key === '.') return this.frameSelected();
+      return;
+    }
     if (e.key === 'Escape') return;
     if (e.key === 'Delete' || (k === 'x' && !ctrl)) { if (this.mode === 'object') this.deleteObjects(); else if (this.isEditLike) this.deleteElements(); return; }
     if (k === 'g') return void this.startTransform('move', 'key');

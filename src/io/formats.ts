@@ -107,13 +107,20 @@ export function exportSTL(objects: SceneObject[]): ArrayBuffer {
 }
 
 /* ------------------------------------------------------------------ glTF */
-export async function exportGLB(objects: SceneObject[], getTexture: (url: string) => THREE.Texture): Promise<ArrayBuffer> {
+export async function exportGLB(objects: SceneObject[], getTexture: (o: SceneObject) => THREE.Texture | null): Promise<ArrayBuffer> {
   const root = new THREE.Scene();
   for (const o of objects) {
     const m = evaluate(o.mesh, o.modifiers);
     const built = buildGeometry(m, o.smooth);
     const mat = new THREE.MeshStandardMaterial({ color: new THREE.Color(o.material.color), roughness: o.material.roughness, metalness: o.material.metalness });
-    if (o.material.texture) { mat.map = getTexture(o.material.texture); mat.color.set('#ffffff'); }
+    const tex = getTexture(o);
+    if (tex) {
+      mat.map = tex;
+      mat.color.set('#ffffff');
+      if (o.material.alphaClip) mat.alphaTest = 0.5;
+      else if (o.material.blendAlpha) mat.transparent = true;
+    }
+    if (o.material.unlit && tex) { mat.emissiveMap = tex; mat.emissive.set('#ffffff'); mat.color.set('#000000'); }
     const mesh = new THREE.Mesh(built.geometry, mat);
     mesh.name = o.name;
     mesh.position.set(...o.position);
@@ -191,6 +198,6 @@ export function importSTL(data: ArrayBuffer): Mesh {
 }
 
 /* ------------------------------------------------------------------ project */
-export function serializeProject(scene: Scene): string {
-  return JSON.stringify(scene.toJSON());
+export function serializeProject(scene: Scene, layerPNG: Record<string, string> = {}): string {
+  return JSON.stringify({ ...scene.toJSON(), layerPNG });
 }

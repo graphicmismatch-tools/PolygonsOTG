@@ -13,12 +13,17 @@ import { V3 } from '../core/vec';
 import { Modifier } from '../core/modifiers';
 import { openInputTest } from './inputTest';
 import { colorPicker } from './colorPicker';
+import { PaintUI } from './paintUI';
+import { TextureEditor } from '../paint/textureEditor';
+import { encodePNG, decodeImage } from '../paint/imageStore';
+import { loadPerf, savePerf } from './perf';
 
 const MODES: { id: AppMode; label: string; icon: string }[] = [
   { id: 'object', label: 'Object', icon: 'modeObject' },
   { id: 'edit', label: 'Edit', icon: 'modeEdit' },
   { id: 'sculpt', label: 'Sculpt', icon: 'modeSculpt' },
   { id: 'uv', label: 'UV editing', icon: 'modeUV' },
+  { id: 'paint', label: 'Texture paint', icon: 'modePaint' },
 ];
 
 const MOD_NAMES: Record<string, string> = { mirror: 'Mirror', subsurf: 'Subdivision', remesh: 'Remesh', decimate: 'Decimate' };
@@ -39,6 +44,9 @@ export class UI {
   panel!: HTMLElement;
   view3d!: HTMLElement;
   viewUV!: HTMLElement;
+  viewPaint!: HTMLElement;
+  tex!: TextureEditor;
+  paint = new PaintUI(this);
   modalBar!: HTMLElement;
   editBar!: HTMLElement;
   statusEl!: HTMLElement;
@@ -58,20 +66,26 @@ export class UI {
     this.view3d = h('div', { class: 'view view3d' }, canvas, overlay);
     const uvCanvas = h('canvas', { class: 'uvcanvas' });
     this.viewUV = h('div', { class: 'view viewuv hidden' }, uvCanvas);
+    const texCanvas = h('canvas', { class: 'texcanvas' });
+    this.viewPaint = h('div', { class: 'view viewpaint hidden' }, texCanvas);
     this.topbar = h('header', { class: 'topbar' });
     this.rail = h('nav', { class: 'rail' });
     this.panel = h('aside', { class: 'panel hidden' });
     this.modalBar = h('div', { class: 'modalbar hidden' });
     this.editBar = h('div', { class: 'editbar' });
     this.statusEl = h('div', { class: 'status' });
-    const workspace = h('div', { class: 'workspace' }, this.view3d, this.viewUV);
+    const workspace = h('div', { class: 'workspace' }, this.view3d, this.viewUV, this.viewPaint);
     const main = h('div', { class: 'main' }, this.rail, workspace, this.panel);
     this.root.append(this.topbar, main);
     this.view3d.append(this.editBar, this.modalBar, this.statusEl, this.navWidget());
 
-    this.app = new App(canvas, overlay, this.view3d);
+    this.app = new App(canvas, overlay, this.view3d, { antialias: loadPerf().antialias });
     this.uv = new UVEditor(uvCanvas, this.viewUV, this.app);
     this.app.uvRedraw = () => this.uv.redraw();
+    this.tex = new TextureEditor(texCanvas, this.viewPaint, this.app);
+    this.app.paintRedraw = () => this.tex.redraw();
+    this.tex.onPick = () => this.renderEditBar();
+    this.app.maxDpr = loadPerf().maxDpr;
     this.uv.onModal = () => this.renderModal();
     installTooltips();
     this.loadInputSettings();
@@ -83,11 +97,15 @@ export class UI {
     app.on('modal', () => this.renderModal());
     app.on('history', () => this.renderTop());
     app.on('status', () => this.renderStatus());
+    let paintUI = 0;
+    app.on('paint', () => { cancelAnimationFrame(paintUI); paintUI = requestAnimationFrame(() => { if (app.mode === 'paint') { this.renderRail(); this.renderEditBar(); this.renderPanel(); this.renderStatus(); } }); });
 
     const ro = new ResizeObserver(() => { app.resize(); this.uv.resize(); });
     ro.observe(this.view3d);
     ro.observe(this.viewUV);
-    window.addEventListener('resize', () => { app.resize(); this.uv.resize(); });
+    ro.observe(this.viewPaint);
+    new ResizeObserver(() => this.tex.resize()).observe(this.viewPaint);
+    window.addEventListener('resize', () => { app.resize(); this.uv.resize(); this.tex.resize(); });
     this.renderAll();
   }
 
@@ -116,6 +134,7 @@ export class UI {
     this.app.vp.setBackground(c.viewport);
     Object.assign(this.uv.colors, { uvBg: c.uvBg, uvPaper: c.uvPaper, faceTint: c.faceTint, corner: c.corner });
     this.uv.redraw();
+    if (this.tex) { this.tex.colors.bg = c.uvBg; this.tex.redraw(); }
     if (save) saveTheme(this.theme);
   }
 
@@ -123,6 +142,9 @@ export class UI {
     this.root.classList.toggle('left-handed', this.app.settings.leftHanded);
     this.root.dataset.mode = this.app.mode;
     this.viewUV.classList.toggle('hidden', this.app.mode !== 'uv');
+    const layout = this.app.painter.settings.layout;
+    this.viewPaint.classList.toggle('hidden', this.app.mode !== 'paint' || layout === '3d');
+    this.view3d.classList.toggle('hidden', this.app.mode === 'paint' && layout === '2d');
     this.panel.classList.toggle('hidden', !this.app.settings.panelOpen);
     this.renderTop();
     this.renderRail();
@@ -130,7 +152,7 @@ export class UI {
     this.renderPanel();
     this.renderModal();
     this.renderStatus();
-    requestAnimationFrame(() => { this.app.resize(); this.uv.resize(); });
+    requestAnimationFrame(() => { this.app.resize(); this.uv.resize(); this.tex.resize(); });
   }
 
   /* ================================================================ top bar */
@@ -141,7 +163,7 @@ export class UI {
     const tabs = h('div', { class: 'tabs' }, MODES.map((m) => h('button', {
       class: `tab${app.mode === m.id ? ' active' : ''}`,
       tip: `${m.label} mode`,
-      onclick: () => app.setMode(m.id),
+      onclick: () => { app.setMode(m.id); if (m.id === 'paint' && app.mode === 'paint') this.paint.ensureTexture(); },
     }, icon(m.icon, 22))));
     const undo = h('button', { class: 'iconbtn', tip: app.history.undoLabel ? `Undo ${app.history.undoLabel}` : 'Undo', disabled: !app.history.canUndo && !app.modal, onclick: () => app.undo() }, icon('undo'));
     const redo = h('button', { class: 'iconbtn', tip: 'Redo', disabled: !app.history.canRedo, onclick: () => app.redo() }, icon('redo'));
@@ -183,15 +205,25 @@ export class UI {
 
   private async saveProject() {
     this.app.confirmModal();
-    await saveFile(`scene_${stamp()}.potg`, 'application/json', serializeProject(this.app.scene));
+    // texture layers travel inside the project as PNG data URLs
+    const layerPNG: Record<string, string> = {};
+    for (const d of this.app.scene.usedImages()) for (const l of d.layers) layerPNG[l.id] = encodePNG(l.data, d.width, d.height);
+    await saveFile(`scene_${stamp()}.potg`, 'application/json', serializeProject(this.app.scene, layerPNG));
     if (!isAndroidApp()) toast('Project saved');
   }
 
   private async openProject() {
     const f = await openFile('.potg,.json,application/json');
     if (!f) return;
-    try { this.app.loadProject(JSON.parse(await f.text())); toast(`Opened ${f.name}`); }
-    catch (e) { toast(`Could not open: ${(e as Error).message}`); }
+    try {
+      const json = JSON.parse(await f.text());
+      const px = new Map<string, Uint8ClampedArray>();
+      for (const [id, url] of Object.entries((json.layerPNG ?? {}) as Record<string, string>)) {
+        try { px.set(id, (await decodeImage(url)).data); } catch { /* missing layer becomes transparent */ }
+      }
+      this.app.loadProject(json, (id) => px.get(id));
+      toast(`Opened ${f.name}`);
+    } catch (e) { toast(`Could not open: ${(e as Error).message}`); }
   }
 
   private async importModel(kind: 'obj' | 'glb' | 'stl') {
@@ -234,7 +266,11 @@ export class UI {
     try {
       if (kind === 'obj') await saveFile(`${name}.obj`, 'text/plain', exportOBJ(objs));
       else if (kind === 'stl') await saveFile(`${name}.stl`, 'model/stl', exportSTL(objs));
-      else await saveFile(`${name}.glb`, 'model/gltf-binary', await exportGLB(objs, (u) => this.app.vp.getTexture(u)));
+      else await saveFile(`${name}.glb`, 'model/gltf-binary', await exportGLB(objs, (o) => {
+        const d = this.app.scene.imageOf(o);
+        if (d) return this.app.painter.store.texture(d);
+        return o.material.texture ? this.app.vp.getTexture(o.material.texture) : null;
+      }));
       if (!isAndroidApp()) toast(`Exported ${name}.${kind}`);
     } catch (e) { toast(`Export failed: ${(e as Error).message}`); }
   }
@@ -247,13 +283,13 @@ export class UI {
 
   /* ================================================================ left rail */
   /** Icon tool button; `name` is the friendly name shown on long-press. */
-  private btn(iconName: string, name: string, action: () => void, opts: { active?: boolean; cls?: string; disabled?: boolean } = {}) {
+  btn(iconName: string, name: string, action: () => void, opts: { active?: boolean; cls?: string; disabled?: boolean } = {}) {
     return h('button', { class: `tool${opts.active ? ' active' : ''}${opts.cls ? ' ' + opts.cls : ''}`, tip: name, disabled: opts.disabled, onclick: action }, icon(iconName, 24));
   }
-  private group(...items: (HTMLElement | null)[]) {
+  group(...items: (HTMLElement | null)[]) {
     return h('div', { class: 'rail-group' }, ...items);
   }
-  private menuBtn(iconName: string, name: string, items: () => MenuItem[], cls = '') {
+  menuBtn(iconName: string, name: string, items: () => MenuItem[], cls = '') {
     const b: HTMLButtonElement = h('button', { class: `tool more ${cls}`, tip: name, onclick: () => showMenu(b, items(), name) }, icon(iconName, 24));
     return b;
   }
@@ -361,6 +397,8 @@ export class UI {
           mode === 'edit' ? this.btn('unwrap', 'Unwrap UVs (U)', () => app.uvUnwrap()) : null,
         ),
       );
+    } else if (mode === 'paint') {
+      this.rail.append(...this.paint.rail());
     } else if (mode === 'sculpt') {
       const b = app.brush;
       this.rail.append(
@@ -430,6 +468,13 @@ export class UI {
     const sep = () => h('span', { class: 'chip-sep' });
     const edit = app.isEditLike;
     const items: Node[] = [];
+    if (app.mode === 'paint') {
+      items.push(...this.paint.editBar());
+      const tapP = app.gestures.settings.touchAsPen;
+      items.push(h('button', { class: `chip${tapP ? ' on' : ''}`, tip: tapP ? 'Touch acts like a pen: ON' : 'Touch acts like a pen: OFF', onclick: () => { app.gestures.settings.touchAsPen = !tapP; this.saveInputSettings(); this.renderEditBar(); this.renderStatus(); } }, icon('touchPen', 20)));
+      this.editBar.append(...items);
+      return;
+    }
     if (edit) {
       items.push(
         chip('vert', app.selectMode === 'vert', () => app.setSelectMode('vert'), 'Vertex select (1)'),
@@ -476,7 +521,7 @@ export class UI {
     this.editBar.append(...items);
   }
 
-  private slider(iconName: string, name: string, value: number, min: number, max: number, step: number, set: (v: number) => void, unit = '') {
+  slider(iconName: string, name: string, value: number, min: number, max: number, step: number, set: (v: number) => void, unit = '') {
     const out = h('span', { class: 'slider-val' }, `${fmt(value, 2)}${unit}`);
     const input = h('input', { type: 'range', min: String(min), max: String(max), step: String(step), value: String(value), 'aria-label': name }) as HTMLInputElement;
     input.addEventListener('input', () => { const v = +input.value; out.textContent = `${fmt(v, 2)}${unit}`; set(v); });
@@ -566,6 +611,7 @@ export class UI {
     const app = this.app;
     const pen = app.gestures.penMode;
     if (app.modal || this.uv.modal) return '';
+    if (app.mode === 'paint') return this.paint.hint();
     if (app.gestures.settings.touchAsPen && !pen) {
       if (app.mode === 'sculpt') return 'Touch = pen: 1 finger sculpts anywhere · 2 fingers pan/zoom · orbit with the nav buttons';
       return 'Touch = pen: tap select · drag empty = box select · drag element = move · 2 fingers pan/zoom · orbit with the nav buttons';
@@ -636,6 +682,7 @@ export class UI {
 
     const a = app.active;
     if (app.mode === 'sculpt') this.panel.append(this.brushSection());
+    if (app.mode === 'paint') { this.panel.append(...this.paint.panel()); this.panel.scrollTop = this.panelScroll; return; }
     if (a) {
       // object properties
       const name = h('input', { class: 'text', value: a.name }) as HTMLInputElement;
@@ -849,6 +896,16 @@ export class UI {
       check('One-finger drag on empty space orbits', s.touchOrbit, (x) => (s.touchOrbit = x)),
       check('Drag vertices / selected elements directly', s.tweak, (x) => (s.tweak = x)),
       check('Left-handed layout (tools on the right)', s.leftHanded, (x) => { s.leftHanded = x; this.renderAll(); }),
+      h('h4', {}, 'Performance'),
+      (() => {
+        const perf = loadPerf();
+        const opts: [number, string][] = [[1, '1×'], [1.25, '1.25×'], [1.5, '1.5×'], [2, '2×'], [3, 'Max']];
+        return h('div', {},
+          h('div', { class: 'row' }, h('span', { class: 'vlabel wide' }, '3D resolution'), seg(opts.map(([v, l]) => [String(v), l] as [string, string]), String(perf.maxDpr), (v) => { perf.maxDpr = +v; savePerf(perf); app.maxDpr = perf.maxDpr; app.resize(); })),
+          h('p', { class: 'note' }, `Caps the 3D view's pixel density (this screen: ${(window.devicePixelRatio || 1).toFixed(2)}×). Lower is smoother on mid-range phones and saves battery.`),
+          check('Anti-aliasing (smooth edges; applies after restarting the app)', perf.antialias, (x) => { perf.antialias = x; savePerf(perf); }),
+        );
+      })(),
       h('h4', {}, 'Snapping increments'),
       num('Move (units)', s.snap.move, (x) => (s.snap.move = x)),
       num('Rotate (degrees)', s.snap.rotate, (x) => (s.snap.rotate = x)),
