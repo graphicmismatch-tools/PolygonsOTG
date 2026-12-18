@@ -134,7 +134,18 @@ npm run apk        # web build + cap sync + ./gradlew assembleDebug
                    # -> android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-The debug APK installs directly by sideloading or with `adb install`. Add a release `signingConfig` before publishing to a store. The GitHub Actions workflow (`.github/workflows/android.yml`) runs the tests and uploads the web bundle and the APK as build artifacts.
+The app's package name is `com.graphicmismatch.polygonsotg`. The debug APK installs directly by sideloading or with `adb install`.
+
+### Continuous builds and releases
+
+- `.github/workflows/android.yml` runs on every branch push and pull request: tests, web build and a debug APK, uploaded as build artifacts.
+- `.github/workflows/release.yml` runs when a `v*` tag is pushed (or by hand for an existing tag). It builds a release APK and a Play Store app bundle, sets `versionName` from the tag and `versionCode` as MAJOR×10000 + MINOR×100 + PATCH (v2.0.0 → 20000), and publishes a GitHub release with the APK, the bundle, a zip of the web build and checksums. Tags with a suffix (`v2.1.0-beta.1`) become pre-releases.
+
+```bash
+git tag v2.0.1 && git push origin v2.0.1
+```
+
+To sign releases with your own key, add these repository secrets: `ANDROID_KEYSTORE_BASE64` (output of `base64 -w0 release.jks`), `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD`. Without them, release builds are signed with a debug key: they install fine, but can't go to Google Play, and a build signed with the real key won't install over them.
 
 ## Project layout
 

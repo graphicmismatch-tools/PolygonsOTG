@@ -1,7 +1,7 @@
 {
   "name": "polygons-otg",
   "private": true,
-  "version": "0.1.0",
+  "version": "2.0.0",
   "description": "Low-to-medium poly 3D modelling toolkit for Android (touch + stylus)",
   "type": "module",
   "scripts": {

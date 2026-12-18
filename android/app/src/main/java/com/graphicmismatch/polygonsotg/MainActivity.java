@@ -1,4 +1,4 @@
-package app.polygons.otg;
+package com.graphicmismatch.polygonsotg;
 
 import com.getcapacitor.BridgeActivity;
 
