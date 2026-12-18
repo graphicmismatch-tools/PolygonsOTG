@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { Viewport } from '../render/viewport';
 import { SceneObject } from '../core/scene';
 import { V3 } from '../core/vec';
-import { PoseXf, Quat, clonePose, evalArmature, isAncestor, isConnected, parentBase } from '../core/armature';
+import { PoseXf, Quat, clonePose, evalArmature, isAncestor, isConnected, parentBase, mirrorBone, flipPose } from '../core/armature';
 
 export type TKind = 'move' | 'rotate' | 'scale';
 export type Axis = 'x' | 'y' | 'z' | 'n' | null; // 'n' = custom (e.g. normal)
@@ -56,6 +56,8 @@ export interface BoneTarget {
   obj: SceneObject;
   bones: number[];
   orig: PoseXf[];
+  /** mirror posing: [source, partner, partner's original pose] */
+  mirror?: [number, number, PoseXf][];
 }
 export type TTarget = VertTarget | ObjTarget | BoneTarget;
 
@@ -359,6 +361,7 @@ export class TransformSession {
       else if (this.kind === 'scale') { pose.scale = [sc.x, sc.y, sc.z]; }
       else pose.loc = [pos.x, pos.y, pos.z];
     }
+    for (const [src, partner] of t.mirror ?? []) arm.bones[partner].pose = flipPose(arm.bones[src].pose);
     t.obj.mesh.touch();
   }
 
@@ -367,6 +370,7 @@ export class TransformSession {
     const t = this.target;
     if (t.kind === 'bones') {
       t.bones.forEach((b, i) => { t.obj.armature!.bones[b].pose = clonePose(t.orig[i]); });
+      for (const [, partner, orig] of t.mirror ?? []) t.obj.armature!.bones[partner].pose = clonePose(orig);
       t.obj.mesh.touch();
       this.onChange();
       return;
@@ -447,5 +451,20 @@ export function objTarget(objs: SceneObject[]): ObjTarget {
 }
 
 export function boneTarget(obj: SceneObject, bones: number[]): BoneTarget {
-  return { kind: 'bones', obj, bones, orig: bones.map((b) => clonePose(obj.armature!.bones[b].pose)) };
+  const arm = obj.armature!;
+  const t: BoneTarget = { kind: 'bones', obj, bones, orig: bones.map((b) => clonePose(arm.bones[b].pose)) };
+  if (arm.mirrorPose) {
+    const set = new Set(bones);
+    t.mirror = [];
+    for (const b of bones) {
+      const p = mirrorBone(arm, b);
+      if (p >= 0 && p !== b && !set.has(p)) t.mirror.push([b, p, clonePose(arm.bones[p].pose)]);
+    }
+  }
+  return t;
+}
+
+/** Bones a bone transform changed (selection plus mirrored partners). */
+export function boneTargetBones(t: BoneTarget): number[] {
+  return [...t.bones, ...(t.mirror ?? []).map(([, p]) => p)];
 }

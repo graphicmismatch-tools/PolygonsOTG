@@ -251,8 +251,10 @@ export function arrayMod(src: Mesh, axis: 0 | 1 | 2, count: number, rel: number,
       if (o !== undefined && o !== fi) { drop.add(`${fi}-`); drop.add(`${o}+`); }
     });
   }
+  if (src.groups.length) m.groups = src.groups.slice();
   for (let c = 0; c < count; c++) {
     const base = c * n;
+    if (src.groups.length) for (let i = 0; i < n; i++) m.vw[base + i] = src.weightsOf(i).map(([g, w]) => [g, w] as [number, number]);
     for (const p of src.verts) { const q: V3 = [p[0], p[1], p[2]]; q[axis] += step * c; m.verts.push(q); }
     src.faces.forEach((f, fi) => {
       // `fi+`: face meets the next copy, `fi-`: face meets the previous copy
@@ -297,6 +299,10 @@ export function solidify(src: Mesh, thickness: number, offset: number, rim: bool
   const at = (v: number, t: number): V3 => { const p = src.verts[v], k = thickness * t * scaleK[v]; return [p[0] + N[v][0] * k, p[1] + N[v][1] * k, p[2] + N[v][2] * k]; };
   for (let v = 0; v < n; v++) m.verts.push(at(v, outer));
   for (let v = 0; v < n; v++) m.verts.push(at(v, inner));
+  if (src.groups.length) {
+    m.groups = src.groups.slice();
+    for (let v = 0; v < n; v++) { const l = src.weightsOf(v); m.vw[v] = l.map(([g, w]) => [g, w]); m.vw[v + n] = l.map(([g, w]) => [g, w]); }
+  }
   for (const f of src.faces) {
     m.faces.push({ v: f.v.slice(), uv: f.uv.map((u) => [u[0], u[1]] as V2) });
     m.faces.push({ v: f.v.map((x) => x + n).reverse(), uv: f.uv.map((u) => [u[0], u[1]] as V2).reverse() });

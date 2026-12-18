@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { Scene, SceneObject, evalContext, meshToArmature } from './core/scene';
 import * as rig from './core/armature';
+import * as rigT from './core/rigTemplates';
+import { makePreset, PresetId } from './core/animPresets';
 import { autoWeights, mirrorWeightsX, topInfluences } from './core/skin';
 import { WeightStroke, WeightBrush, defaultWeightBrush } from './modes/weightPaint';
 import { History } from './core/history';
@@ -13,7 +15,7 @@ import { V3 } from './core/vec';
 import { Viewport, AppMode, v3 } from './render/viewport';
 import { Gizmo, GizmoKind, GizmoHandle, segDist } from './render/overlay';
 import { Gestures, PInfo, ToolHandler } from './input';
-import { TransformSession, TKind, Axis, vertTarget, objTarget, boneTarget, Snap, Falloff, buildProp, setPropRadius } from './modes/transform';
+import { TransformSession, TKind, Axis, vertTarget, objTarget, boneTarget, boneTargetBones, Snap, Falloff, buildProp, setPropRadius } from './modes/transform';
 import { bevel as bevelOp } from './core/bevel';
 import { remesh, RemeshMode, RemeshInfo, defaultRemeshSize } from './core/remesh';
 import { decimate, DecimateMode, unsubdivide } from './core/decimate';
@@ -520,7 +522,7 @@ export class App {
       m.session.endDrag();
       m.onConfirm?.();
       const t = m.session.target;
-      if (t.kind === 'bones' && this.autoKey) this.keyBones(t.obj, t.bones);
+      if (t.kind === 'bones' && this.autoKey) this.keyBones(t.obj, boneTargetBones(t));
     } else m.flush?.();
     this.emit('modal');
     this.changed();
@@ -2027,6 +2029,185 @@ export class App {
     this.status('Added an IK target bone — move it in Pose mode');
   }
 
+  /* ================================================================ rig templates */
+  /**
+   * Add a premade rig. With meshes selected (and `fit`), the skeleton is fitted
+   * to their combined shape, placed at their feet, optionally given controls
+   * and bound with automatic weights: a one-step auto-rig.
+   */
+  addRigTemplate(id: rigT.TemplateId, opts: rigT.TemplateOptions & { fit?: boolean; controls?: boolean; bind?: boolean } = {}) {
+    this.confirmModal();
+    if (this.mode !== 'object') this.setMode('object');
+    const meshes = opts.fit === false ? [] : this.selectedObjects().filter((o) => !o.armature && o.mesh.verts.length);
+    // world-space points of the meshes (subsampled for very dense meshes)
+    const world: V3[] = [];
+    for (const o of meshes) {
+      const M = this.vp.objectMatrix(o);
+      const step = Math.max(1, Math.floor(o.mesh.verts.length / 20000));
+      const v = new THREE.Vector3();
+      for (let i = 0; i < o.mesh.verts.length; i += step) { v.set(...o.mesh.verts[i]).applyMatrix4(M); world.push([v.x, v.y, v.z]); }
+    }
+    const t = rigT.RIG_TEMPLATES.find((x) => x.id === id)!;
+    this.record(`Add ${t.label} rig`);
+    let origin: V3;
+    if (world.length) {
+      const b = rigT.pointsBounds(world);
+      origin = [(b.min[0] + b.max[0]) / 2, b.min[1], (b.min[2] + b.max[2]) / 2];
+    } else {
+      const c = this.vp.cam.target;
+      origin = [round(c.x), round(c.y), round(c.z)];
+    }
+    const local = world.map((p) => [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]] as V3);
+    const { mesh, arm } = rigT.buildArmature(rigT.templateBones(id, opts, local), id);
+    const o = new SceneObject(this.scene.uniqueName(`${t.label.split(' ')[0]}Rig`), mesh);
+    o.armature = arm;
+    o.position = origin;
+    const gen = opts.controls !== false ? rigT.generateControls(mesh, arm) : 0;
+    this.scene.add(o);
+    let bound = 0;
+    if (opts.bind !== false && meshes.length) {
+      for (const m of meshes) {
+        m.modifiers = m.modifiers.filter((x) => x.type !== 'armature');
+        const md = newModifier('armature');
+        md.target = o.id;
+        m.modifiers.unshift(md);
+        autoWeights(m.mesh, o.mesh, arm, meshToArmature(m, o));
+        bound++;
+      }
+    }
+    this.scene.selected = new Set([o.id]);
+    this.scene.activeId = o.id;
+    this.changed();
+    const parts = [`${t.label} rig: ${arm.bones.length} bones`];
+    if (gen) parts.push(`${gen} IK limb${gen > 1 ? 's' : ''}`);
+    if (bound) parts.push(`bound ${bound} mesh${bound > 1 ? 'es' : ''}`);
+    else if (!meshes.length) parts.push('select a mesh first to fit and bind automatically');
+    this.status(parts.join(' · '), 5000);
+  }
+
+  /** Rigify-style generate: root, IK controls and poles for limbs tagged arm / leg. */
+  generateRigControls() {
+    const o = this.armObj;
+    if (!o) { this.status('Select an armature'); return; }
+    if (this.mode === 'edit') this.setMode('object');
+    this.record('Generate controls');
+    const n = rigT.generateControls(o.mesh, o.armature!);
+    o.mesh.touch();
+    this.changed();
+    this.status(n ? `Generated controls for ${n} limb${n > 1 ? 's' : ''} · Pose mode: move the IK controls` : 'Added a root control · tag limb bones as Arm / Leg (Bones panel) to get IK controls', 5000);
+  }
+
+  removeRigControls() {
+    const o = this.armObj;
+    if (!o || !o.armature!.bones.some((b) => b.gen)) { this.status('No generated controls'); return; }
+    this.record('Remove controls');
+    rigT.removeControls(o.mesh, o.armature!);
+    this.changed();
+  }
+
+  limbs(): rigT.Limb[] { const o = this.armObj; return o ? rigT.findLimbs(o.armature!) : []; }
+
+  /** IK / FK switch with snapping; with auto-key, keys the affected bones. */
+  setLimbIK(limb: rigT.Limb, on: boolean) {
+    const o = this.armObj;
+    if (!o) return;
+    this.confirmModal();
+    this.record(on ? 'Switch to IK' : 'Switch to FK');
+    rigT.setLimbIK(o.mesh, o.armature!, limb, on);
+    if (this.autoKey) this.keyBones(o, [limb.upper, limb.lower, limb.end, limb.target, limb.pole].filter((i) => i >= 0));
+    o.mesh.touch();
+    this.changed();
+  }
+
+  setBoneRigType(o: SceneObject, i: number, t: rig.RigType | null) {
+    this.setBoneProp(o, i, 'Rig type', (b) => { if (t) b.rigType = t; else delete b.rigType; });
+  }
+
+  setMirrorPose(on: boolean) {
+    const o = this.armObj;
+    if (!o) return;
+    o.armature!.mirrorPose = on;
+    this.emit('mode');
+    this.status(on ? 'Mirror posing on: posing a .L bone poses its .R partner' : 'Mirror posing off');
+  }
+
+  /** Select the .L/.R partners of the selected bones (adds them with `extend`). */
+  selectMirrorBones(extend = false) {
+    const o = this.armObj;
+    if (!o) return;
+    const arm = o.armature!;
+    const m = arm.selected.map((i) => rig.mirrorBone(arm, i)).filter((i) => i >= 0);
+    arm.selected = extend ? [...new Set([...arm.selected, ...m])] : [...new Set(m)];
+    arm.active = rig.mirrorBone(arm, arm.active) >= 0 ? rig.mirrorBone(arm, arm.active) : arm.selected[0] ?? -1;
+    this.changed();
+  }
+
+  private poseClipboard: Map<string, rig.PoseXf> | null = null;
+
+  copyPose() {
+    const o = this.armObj;
+    if (!o) return;
+    const arm = o.armature!;
+    const ids = arm.selected.length ? arm.selected : arm.bones.map((_, i) => i);
+    this.poseClipboard = new Map(ids.map((i) => [arm.bones[i].name, rig.clonePose(arm.bones[i].pose)]));
+    this.status(`Copied the pose of ${ids.length} bone${ids.length > 1 ? 's' : ''}`);
+    this.emit('mode');
+  }
+
+  /** Paste onto bones of the same name; flipped pastes onto the mirrored partners. */
+  pastePose(flipped = false) {
+    const o = this.armObj;
+    if (!o || !this.poseClipboard) { this.status('Copy a pose first'); return; }
+    const arm = o.armature!;
+    this.confirmModal();
+    this.record(flipped ? 'Paste Flipped Pose' : 'Paste Pose');
+    const touched: number[] = [];
+    for (const [name, pose] of this.poseClipboard) {
+      const target = flipped ? rig.flipName(name) : name;
+      const i = arm.bones.findIndex((b) => b.name === target);
+      if (i < 0) continue;
+      arm.bones[i].pose = flipped ? rig.flipPose(pose) : rig.clonePose(pose);
+      touched.push(i);
+    }
+    if (this.autoKey && touched.length) this.keyBones(o, touched);
+    o.mesh.touch();
+    this.changed();
+    this.status(`Pasted ${touched.length} bone${touched.length === 1 ? '' : 's'}${flipped ? ' (flipped)' : ''}`);
+  }
+
+  /** Make a ready-made action (walk, idle…) and play it. */
+  applyAnimPreset(id: PresetId) {
+    const o = this.animArm;
+    if (!o) { this.status('Select an armature'); return; }
+    if (this.playing) this.togglePlay();
+    this.confirmModal();
+    this.record('Add animation preset');
+    const arm = o.armature!;
+    for (const b of arm.bones) b.pose = rig.identityPose();
+    const act = makePreset(o.mesh, arm, id);
+    const names = new Set(arm.actions.map((a) => a.name));
+    let name = act.name;
+    for (let k = 2; names.has(name); k++) name = `${act.name} ${k}`;
+    act.name = name;
+    arm.actions.push(act);
+    arm.activeAction = arm.actions.length - 1;
+    this.setFrame(act.start);
+    this.changed();
+    this.status(`${name}: ${act.end - act.start} frames · tweak any bone and key it (I) to make it yours`, 5000);
+    this.togglePlay();
+  }
+
+  /** Key every bone of the rig at the current frame. */
+  keyWholeRig() {
+    const o = this.animArm;
+    if (!o) return;
+    this.confirmModal();
+    this.record('Key whole rig');
+    this.keyBones(o, o.armature!.bones.map((_, i) => i));
+    this.changed();
+    this.status(`Keyed all bones at frame ${Math.round(this.frame)}`);
+  }
+
   /* ================================================================ animation */
   /** Armature the timeline drives: the active armature, or the one the active mesh is bound to. */
   get animArm(): SceneObject | null { return this.armObj ?? this.armatureOf(this.active); }
@@ -2347,6 +2528,10 @@ export class App {
     if (e.key === 'Escape') return;
     if (e.key === 'Delete' || (k === 'x' && !ctrl)) { if (this.mode === 'object') this.deleteObjects(); else if (this.editObj?.armature) this.deleteBonesOp(); else if (this.isEditLike) this.deleteElements(); return; }
     if (this.mode === 'pose') {
+      if (ctrl && k === 'c') { e.preventDefault(); return this.copyPose(); }
+      if (ctrl && k === 'v') { e.preventDefault(); return this.pastePose(e.shiftKey); }
+      if (k === 'm' && e.shiftKey && !ctrl) return this.selectMirrorBones(true);
+      if (k === 'k' && e.shiftKey && !ctrl) return this.keyWholeRig();
       if (k === 'r' && e.altKey) return this.clearPose();
       if (k === 'i' && e.altKey) return this.deleteKey();
       if (k === 'i' && !ctrl) return this.insertKey();

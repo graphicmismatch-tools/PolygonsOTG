@@ -17,6 +17,8 @@ import * as rig from '../core/armature';
 import { UVLayoutOptions, defaultLayoutOptions, drawUVLayout, uvLayoutSVG, uvLayoutPNG, uvLayoutCheck } from '../io/uvLayout';
 import { colorPicker } from './colorPicker';
 import { PaintUI } from './paintUI';
+import { RIG_TEMPLATES, TemplateId } from '../core/rigTemplates';
+import { presetsFor } from '../core/animPresets';
 import { TextureEditor } from '../paint/textureEditor';
 import { encodePNG, decodeImage } from '../paint/imageStore';
 import { loadPerf, savePerf } from './perf';
@@ -458,7 +460,20 @@ export class UI {
           this.menuBtn('rig', 'Pose', () => [
             { label: 'Clear selected bones', hint: 'Alt+R', action: () => app.clearPose() },
             { label: 'Clear whole pose (rest)', action: () => app.clearPose(true) },
+            { separator: true, label: '' },
+            { label: 'Copy pose', hint: 'Ctrl+C', action: () => app.copyPose() },
+            { label: 'Paste pose', hint: 'Ctrl+V', action: () => app.pastePose(false) },
+            { label: 'Paste flipped', hint: 'Ctrl+Shift+V', action: () => app.pastePose(true) },
+            { label: 'Select mirror bones', hint: 'Shift+M', action: () => app.selectMirrorBones(true) },
+            { label: 'Key whole rig', hint: 'Shift+K', action: () => app.keyWholeRig() },
           ]),
+        ),
+        this.group(
+          this.btn('symmetrize', app.armObj?.armature?.mirrorPose ? 'Mirror posing: on' : 'Mirror posing: off', () => app.setMirrorPose(!app.armObj?.armature?.mirrorPose), { active: !!app.armObj?.armature?.mirrorPose }),
+          this.menuBtn('film', 'Animation presets', () => {
+            const arm = app.armObj?.armature;
+            return arm ? presetsFor(arm).map((p) => ({ label: p.label, hint: p.hint, action: () => app.applyAnimPreset(p.id) })) : [];
+          }),
         ),
       );
     } else if (mode === 'weight') {
@@ -568,7 +583,17 @@ export class UI {
   private rigItems(): MenuItem[] {
     const app = this.app;
     const arms = app.armatures();
-    const items: MenuItem[] = [{ label: 'Add armature', action: () => app.addArmature() }];
+    const meshSel = app.selectedObjects().filter((o) => !o.armature && o.mesh.verts.length).length;
+    const items: MenuItem[] = [
+      { label: 'Auto-rig…', hint: meshSel ? `fit + bind ${meshSel} mesh${meshSel > 1 ? 'es' : ''}` : 'premade rigs', action: () => this.autoRigDialog() },
+      { label: 'Premade rig', submenu: () => RIG_TEMPLATES.map((t) => ({ label: t.label, hint: t.hint, action: () => app.addRigTemplate(t.id, { fingers: false, controls: true, bind: false, fit: meshSel > 0 }) })) },
+      { label: 'Empty armature', hint: 'one bone', action: () => app.addArmature() },
+    ];
+    if (app.armObj) {
+      items.push({ separator: true, label: '' });
+      items.push({ label: 'Generate controls', hint: 'root + IK for Arm / Leg bones', action: () => app.generateRigControls() });
+      if (app.armObj.armature!.bones.some((b) => b.gen)) items.push({ label: 'Remove controls', action: () => app.removeRigControls() });
+    }
     if (arms.length) {
       items.push({ separator: true, label: '' });
       for (const a of arms.slice(0, 6)) {
@@ -578,6 +603,74 @@ export class UI {
       items.push({ label: 'Unbind selected', action: () => app.unbind() });
     }
     return items;
+  }
+
+  /** Pick a premade rig; with meshes selected it is fitted, given controls and bound in one go. */
+  autoRigDialog() {
+    const app = this.app;
+    const meshes = app.selectedObjects().filter((o) => !o.armature && o.mesh.verts.length);
+    let tpl: TemplateId = 'human';
+    const opt = { fingers: false, segments: 8, controls: true, bind: true, fit: true };
+    const body = h('div', { class: 'settings' });
+    const draw = () => {
+      clear(body);
+      const grid = h('div', { class: 'tplgrid' }, RIG_TEMPLATES.map((t) => h('button', { class: `tplbtn${t.id === tpl ? ' on' : ''}`, onclick: () => { tpl = t.id; draw(); } }, h('b', {}, t.label), h('span', {}, t.hint))));
+      const check = (label: string, key: 'fingers' | 'controls' | 'bind' | 'fit', disabled = false) =>
+        h('label', { class: `check${disabled ? ' disabled' : ''}` }, h('input', { type: 'checkbox', checked: opt[key] && !disabled, disabled, onchange: (e: Event) => { opt[key] = (e.target as HTMLInputElement).checked; } }), label);
+      const chain = tpl === 'snake' || tpl === 'tentacle';
+      const segs = h('input', { class: 'num', type: 'text', inputmode: 'numeric', value: String(opt.segments) }) as HTMLInputElement;
+      segs.addEventListener('change', () => { const v = parseInt(segs.value, 10); if (v > 0) opt.segments = Math.min(64, v); });
+      body.append(...([
+        h('h4', {}, 'Rig'), grid,
+        h('h4', {}, 'Options'),
+        tpl === 'human' ? check('Fingers and thumbs (3 bones each)', 'fingers') : null,
+        chain ? h('div', { class: 'row' }, h('span', { class: 'vlabel wide' }, 'Bones in the chain'), segs) : null,
+        check('Generate IK controls (hands, feet, poles, root)', 'controls', tpl === 'snake' || tpl === 'tentacle'),
+        check(meshes.length ? `Fit to the selected mesh${meshes.length > 1 ? 'es' : ''} (${meshes.map((m) => m.name).join(', ').slice(0, 40)})` : 'Fit to a mesh (select one first)', 'fit', !meshes.length),
+        check('Bind with automatic weights', 'bind', !meshes.length),
+        h('div', { class: 'note' }, meshes.length
+          ? 'The figure should stand on the ground facing +Z (front view), with its left on +X. T-pose and A-pose arms are detected. Adjust joints in Edit mode afterwards and run Rig → Generate controls again.'
+          : 'Tip: select your character first and the rig is sized, placed and bound to it automatically.'),
+      ] as (Node | null)[]).filter((n): n is Node => !!n));
+    };
+    draw();
+    dialog('Auto-rig', body, [{ label: 'Cancel' }, { label: meshes.length && opt.bind ? 'Rig it' : 'Add rig', primary: true, action: () => {
+      const chain = tpl === 'snake' || tpl === 'tentacle';
+      app.addRigTemplate(tpl, { fingers: opt.fingers, segments: opt.segments, controls: opt.controls && !chain, bind: opt.bind && meshes.length > 0, fit: opt.fit && meshes.length > 0 });
+    } }]);
+  }
+
+  /** Pose mode: IK/FK switches, mirror posing, pose clipboard and animation presets. */
+  private rigControlsSection(o: SceneObject) {
+    const app = this.app, arm = o.armature!;
+    const out = h('section', { class: 'psec' }, h('h3', {}, 'Rig controls'));
+    const limbs = app.limbs();
+    if (limbs.length) {
+      for (const l of limbs) {
+        out.append(h('div', { class: 'row seg' }, h('span', { class: 'vlabel wide' }, l.label.replace(/ \(.*\)$/, '')),
+          h('button', { class: `segbtn${l.ik ? ' on' : ''}`, tip: 'Inverse kinematics: move the hand / foot control', onclick: () => { if (!l.ik) app.setLimbIK(l, true); } }, 'IK'),
+          h('button', { class: `segbtn${!l.ik ? ' on' : ''}`, tip: 'Forward kinematics: rotate each bone', onclick: () => { if (l.ik) app.setLimbIK(l, false); } }, 'FK')));
+      }
+      out.append(h('div', { class: 'note' }, 'Switching snaps, so the pose stays put.'));
+    } else if (!arm.bones.some((b) => b.gen)) {
+      out.append(h('div', { class: 'note' }, 'No IK controls yet.'), h('div', { class: 'row' }, h('button', { class: 'tiny', onclick: () => app.generateRigControls() }, 'Generate controls')));
+    }
+    out.append(
+      h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: !!arm.mirrorPose, onchange: (e: Event) => app.setMirrorPose((e.target as HTMLInputElement).checked) }), 'Mirror posing (.L ↔ .R)'),
+      h('div', { class: 'row wrap' },
+        h('button', { class: 'tiny', tip: 'Ctrl+C', onclick: () => app.copyPose() }, 'Copy pose'),
+        h('button', { class: 'tiny', tip: 'Ctrl+V', onclick: () => app.pastePose(false) }, 'Paste'),
+        h('button', { class: 'tiny', tip: 'Ctrl+Shift+V — left becomes right', onclick: () => app.pastePose(true) }, 'Paste flipped'),
+        h('button', { class: 'tiny', tip: 'Shift+M', onclick: () => app.selectMirrorBones(true) }, 'Select mirror'),
+        h('button', { class: 'tiny', tip: 'Shift+K', onclick: () => app.keyWholeRig() }, 'Key whole rig')),
+    );
+    const presets = presetsFor(arm);
+    if (presets.length) {
+      out.append(h('h3', {}, 'Animation presets'),
+        h('div', { class: 'row wrap' }, presets.map((p) => h('button', { class: 'tiny', tip: p.hint, onclick: () => app.applyAnimPreset(p.id) }, p.label))),
+        h('div', { class: 'note' }, 'Each preset becomes a new action you can edit: pose bones and key them (I).'));
+    }
+    return out;
   }
 
   /** Rail button showing the painted vertex group; opens a list of bones. */
@@ -968,6 +1061,7 @@ export class UI {
     if (app.mode === 'sculpt') this.panel.append(this.brushSection());
     if (app.mode === 'paint') { this.panel.append(...this.paint.panel()); this.panel.scrollTop = this.panelScroll; return; }
     if (app.mode === 'weight' && a) this.panel.append(this.weightSection());
+    if (app.mode === 'pose' && a?.armature) this.panel.append(this.rigControlsSection(a));
     if (a) {
       // object properties
       const name = h('input', { class: 'text', value: a.name }) as HTMLInputElement;
@@ -1206,6 +1300,8 @@ export class UI {
       h('div', { class: 'row' }, h('span', { class: 'vlabel' }, 'Parent'), parent),
       h('div', { class: 'row' }, h('span', { class: 'vlabel' }, 'Roll°'), roll),
       h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: b.deform, onchange: (e: Event) => app.setBoneProp(o, i, 'Bone deform', (x) => (x.deform = (e.target as HTMLInputElement).checked)) }), 'Deforms the mesh'),
+      b.gen ? h('div', { class: 'note' }, 'Generated control · refreshed by Rig → Generate controls') : h('div', { class: 'row seg' }, h('span', { class: 'vlabel', tip: 'Like Rigify: tag the first bone of a 3-bone limb (upper, lower, hand/foot), then Rig → Generate controls' }, 'Rig type'),
+        ([[null, 'None'], ['arm', 'Arm'], ['leg', 'Leg']] as [('arm' | 'leg' | null), string][]).map(([t, l]) => h('button', { class: `segbtn${(b.rigType ?? null) === t ? ' on' : ''}`, onclick: () => app.setBoneRigType(o, i, t) }, l))),
     );
     if (app.mode === 'pose') out.append(h('div', { class: 'row' }, h('button', { class: 'tiny', onclick: () => app.clearPose() }, 'Clear selected'), h('button', { class: 'tiny', onclick: () => app.clearPose(true) }, 'Clear all')));
     // inverse kinematics
@@ -1401,6 +1497,9 @@ export class UI {
       ['Paint keys', 'B brush · P pencil · E eraser · G fill · I picker · S smudge · L line · U rect · O ellipse · D gradient · M select · V move · X swap colours · [ ] size · Esc deselect'],
       ['Modifiers', 'Mirror, Subdivision, Array, Solidify, Simple deform, Smooth, Wave, Remesh, Decimate; ↑ reorders'],
       ['Spin / poke', 'Edit → Mesh tools. Spin sweeps the selected edges around the object origin (lathe)'],
+      ['Auto-rig', 'Select a character → Rig → Auto-rig: pick Human / Quadruped / Bird / Snake / Tentacle / Prop; it fits, adds IK controls and binds'],
+      ['Rig controls', 'Pose mode panel: IK/FK per limb (snaps), mirror posing, copy / paste flipped pose, animation presets (walk, run, idle, jump, wave…)'],
+      ['Pose keys', 'Ctrl+C / Ctrl+V copy / paste pose · Ctrl+Shift+V paste flipped · Shift+M select mirror · Shift+K key whole rig'],
       ['Rigging', 'Add → Armature · Edit mode: select a joint, Extrude (E) grows a bone · select mesh + armature, Rig → Bind'],
       ['Pose / weights', 'Pose mode: drag a bone to rotate it · Weight mode paints the chosen bone (blue 0 → red 1)'],
       ['Animation', 'Pose mode timeline: drag to scrub, ◆ keys selected bones, auto-key keys every confirmed pose change · the film button manages actions (clips), range and fps'],

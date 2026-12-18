@@ -1015,7 +1015,7 @@ export function spin(m: Mesh, angleDeg: number, steps: number, axis: 0 | 1 | 2, 
       const x = p[a1] - pivot[a1], y = p[a2] - pivot[a2];
       const q: V3 = [p[0], p[1], p[2]];
       q[a1] = pivot[a1] + x * c - y * sn; q[a2] = pivot[a2] + x * sn + y * c;
-      ring.set(v, m.addVert(q));
+      ring.set(v, m.addVert(q, v));
     }
     rings.push(ring);
   }
@@ -1055,7 +1055,7 @@ export function pokeFaces(m: Mesh, offset = 0): number {
     const f = m.faces[fi];
     const n = m.faceNormal(fi);
     const c = m.faceCenter(fi);
-    const ci = m.addVert([c[0] + n[0] * offset, c[1] + n[1] * offset, c[2] + n[2] * offset]);
+    const ci = m.addVert([c[0] + n[0] * offset, c[1] + n[1] * offset, c[2] + n[2] * offset], f.v.map((v) => [v, 1 / f.v.length] as [number, number]));
     centers.push(ci);
     const cuv = avg2(f.uv);
     for (let i = 0; i < f.v.length; i++) {

@@ -34,6 +34,22 @@ export interface Bone {
   pose: PoseXf;
   /** inverse kinematics: this bone's tail reaches for the target bone's head */
   ik?: IKConstraint;
+  /** copy the world rotation of another bone (keeping the rest offset), e.g. a hand following its IK control */
+  follow?: FollowConstraint;
+  /** Rigify-style rig type on the first bone of a limb chain: "Generate controls" builds IK for it */
+  rigType?: RigType;
+  /** made by "Generate controls" (replaced on the next generate) */
+  gen?: boolean;
+  /** display hint for controls */
+  shape?: BoneShape;
+}
+
+export type RigType = 'arm' | 'leg';
+export type BoneShape = 'root' | 'ik' | 'pole' | 'torso';
+
+export interface FollowConstraint {
+  enabled: boolean;
+  target: number;
 }
 
 export interface IKConstraint {
@@ -74,6 +90,10 @@ export interface Armature {
   actions: Action[];
   /** index into actions, -1 none */
   activeAction: number;
+  /** pose mode: posing a .L bone poses its .R partner mirrored */
+  mirrorPose?: boolean;
+  /** template the armature was made from (enables animation presets) */
+  template?: string;
 }
 
 export const identityPose = (): PoseXf => ({ rot: [0, 0, 0, 1], loc: [0, 0, 0], scale: [1, 1, 1] });
@@ -92,9 +112,11 @@ export function cloneAction(a: Action): Action {
 
 export function cloneArmature(a: Armature): Armature {
   return {
-    bones: a.bones.map((b) => ({ ...b, pose: clonePose(b.pose), ...(b.ik ? { ik: { ...b.ik } } : {}) })),
+    bones: a.bones.map((b) => ({ ...b, pose: clonePose(b.pose), ...(b.ik ? { ik: { ...b.ik } } : {}), ...(b.follow ? { follow: { ...b.follow } } : {}) })),
     selected: a.selected.slice(), active: a.active,
     actions: a.actions.map(cloneAction), activeAction: a.activeAction,
+    ...(a.mirrorPose ? { mirrorPose: true } : {}),
+    ...(a.template ? { template: a.template } : {}),
   };
 }
 
@@ -104,11 +126,17 @@ export function armatureFromJSON(j: any): Armature {
       name: String(b.name), parent: b.parent ?? -1, head: b.head, tail: b.tail, roll: b.roll ?? 0, deform: b.deform !== false,
       pose: b.pose ? clonePose(b.pose) : identityPose(),
       ...(b.ik ? { ik: { enabled: b.ik.enabled !== false, target: b.ik.target ?? -1, chain: b.ik.chain ?? 2, pole: b.ik.pole ?? -1, poleAngle: b.ik.poleAngle ?? 0 } } : {}),
+      ...(b.follow ? { follow: { enabled: b.follow.enabled !== false, target: b.follow.target ?? -1 } } : {}),
+      ...(b.rigType === 'arm' || b.rigType === 'leg' ? { rigType: b.rigType } : {}),
+      ...(b.gen ? { gen: true } : {}),
+      ...(typeof b.shape === 'string' ? { shape: b.shape } : {}),
     })),
     selected: (j?.selected ?? []).slice(),
     active: j?.active ?? -1,
     actions: (j?.actions ?? []).map((a: any) => cloneAction({ name: String(a.name ?? 'Action'), start: a.start ?? 1, end: a.end ?? 24, fps: a.fps ?? 24, tracks: a.tracks ?? {} })),
     activeAction: j?.activeAction ?? -1,
+    ...(j?.mirrorPose ? { mirrorPose: true } : {}),
+    ...(typeof j?.template === 'string' ? { template: j.template } : {}),
   };
 }
 
@@ -184,6 +212,24 @@ export function evalArmature(mesh: Mesh, arm: Armature, usePose = true): Armatur
     poses = poses.map(clonePose);
     for (const i of iks) posed = solveIK(mesh, arm, i, poses, rest, restInv, order, posed);
   }
+  const follows = usePose ? order.filter((i) => validFollow(arm, i)) : [];
+  if (follows.length) {
+    if (!iks.length) poses = poses.map(clonePose);
+    for (const i of follows) {
+      const t = arm.bones[i].follow!.target;
+      // world rotation = target's posed rotation · rest offset · own pose rotation
+      const want = new THREE.Quaternion().setFromRotationMatrix(posed[t])
+        .multiply(new THREE.Quaternion().setFromRotationMatrix(rest[t]).invert())
+        .multiply(new THREE.Quaternion().setFromRotationMatrix(rest[i]))
+        .multiply(new THREE.Quaternion(...poses[i].rot));
+      const base = parentBase(arm, i, rest, restInv, posed);
+      const bq = new THREE.Quaternion(), bs = new THREE.Vector3(), bp = new THREE.Vector3();
+      base.decompose(bp, bq, bs);
+      const lq = bq.invert().multiply(want);
+      poses[i] = { ...poses[i], rot: [lq.x, lq.y, lq.z, lq.w] };
+      posed = forwardKinematics(arm, poses, rest, restInv, order);
+    }
+  }
   const skin = posed.map((p, i) => p.clone().multiply(restInv[i]));
   return { rest, posed, skin, poses };
 }
@@ -210,6 +256,12 @@ export function validIK(arm: Armature, i: number): boolean {
   return !ikChain(arm, i).some((c) => c === ik.target || isAncestor(arm, c, ik.target));
 }
 
+export function validFollow(arm: Armature, i: number): boolean {
+  const f = arm.bones[i].follow;
+  if (!f || !f.enabled || f.target < 0 || f.target >= arm.bones.length || f.target === i) return false;
+  return !isAncestor(arm, i, f.target);
+}
+
 const pos3 = (m: THREE.Matrix4) => new THREE.Vector3().setFromMatrixPosition(m);
 
 /**
@@ -232,11 +284,22 @@ function solveIK(mesh: Mesh, arm: Armature, i: number, poses: PoseXf[], rest: TH
   const pole = ik.pole >= 0 && ik.pole < arm.bones.length && ik.pole !== i ? pos3(posed[ik.pole]) : null;
   // a straight chain can't decide which way to fold: nudge the inner joints toward the pole
   // (or the first bone's +Z) so FABRIK has a bend direction to work with
+  const offAxis = (k: number, axis: THREE.Vector3) => { const v = J[k].clone().sub(J[0]); return v.addScaledVector(axis, -v.dot(axis)); };
+  // already solved (e.g. the rest pose): leave the chain alone so nothing drifts
+  if (J[n].distanceTo(target) < total * 1e-5) {
+    if (!pole || n < 2) return posed;
+    const axis = J[n].clone().sub(J[0]).normalize();
+    const pp = pole.clone().sub(J[0]); pp.addScaledVector(axis, -pp.dot(axis));
+    const jp = offAxis(1, axis);
+    if (pp.lengthSq() > 1e-12 && jp.lengthSq() > 1e-12 && Math.abs(Math.atan2(jp.clone().cross(pp).dot(axis), jp.dot(pp)) + ik.poleAngle) < 1e-4) return posed;
+  }
   if (n >= 2) {
     const axis = J[n].clone().sub(J[0]).normalize();
+    let straight = true;
+    for (let k = 1; k < n; k++) if (offAxis(k, axis).length() > total * 0.01) straight = false;
     const hint = pole ? pole.clone().sub(J[0]) : new THREE.Vector3(0, 0, 1).transformDirection(posed[chain[0]]);
     hint.addScaledVector(axis, -hint.dot(axis));
-    if (hint.lengthSq() > 1e-12) { hint.normalize().multiplyScalar(total * 0.02); for (let k = 1; k < n; k++) J[k].add(hint); }
+    if (straight && hint.lengthSq() > 1e-12) { hint.normalize().multiplyScalar(total * 0.02); for (let k = 1; k < n; k++) J[k].add(hint); }
   }
   if (root.distanceTo(target) >= total) {
     const d = target.clone().sub(root).normalize();
@@ -335,6 +398,7 @@ export function deleteBones(mesh: Mesh, arm: Armature, del: Set<number>) {
   const deletedNames = new Set([...del].map((i) => arm.bones[i]?.name));
   arm.bones = keepIdx.map((i) => ({ ...arm.bones[i], parent: newParent(i) }));
   for (const b of arm.bones) if (b.ik) b.ik = { ...b.ik, target: b.ik.target >= 0 ? remap[b.ik.target] : -1, pole: b.ik.pole >= 0 ? remap[b.ik.pole] : -1 };
+  for (const b of arm.bones) if (b.follow) { const t = b.follow.target >= 0 ? remap[b.follow.target] : -1; if (t < 0) delete b.follow; else b.follow = { ...b.follow, target: t }; }
   for (const a of arm.actions) for (const n of deletedNames) delete a.tracks[n];
   arm.selected = arm.selected.filter((i) => remap[i] >= 0).map((i) => remap[i]);
   arm.active = arm.active >= 0 ? remap[arm.active] : -1;
@@ -440,4 +504,25 @@ export function keyFrames(arm: Armature, action: Action, bones?: number[]): numb
 /** Rename a bone's animation tracks. */
 export function renameTracks(arm: Armature, oldName: string, newName: string) {
   for (const a of arm.actions) if (a.tracks[oldName]) { a.tracks[newName] = a.tracks[oldName]; delete a.tracks[oldName]; }
+}
+
+/* ------------------------------------------------------------------ pose mirroring */
+
+/** Mirror a local pose across the X = 0 plane (for .L ↔ .R partners with mirrored rest frames). */
+export function flipPose(p: PoseXf): PoseXf {
+  return { rot: [p.rot[0], -p.rot[1], -p.rot[2], p.rot[3]], loc: [-p.loc[0], p.loc[1], p.loc[2]], scale: [...p.scale] as V3 };
+}
+
+/** Index of a bone's mirror partner (by .L/.R name), the bone itself for centre bones, -1 if missing. */
+export function mirrorBone(arm: Armature, i: number): number {
+  const n = arm.bones[i]?.name;
+  if (!n) return -1;
+  const f = flipName(n);
+  if (f === n) return i;
+  return arm.bones.findIndex((b) => b.name === f);
+}
+
+/** Constraint state of a bone, for cache keys. */
+export function constraintKey(b: Bone): string {
+  return `${b.ik ? JSON.stringify(b.ik) : ''}${b.follow ? `f${b.follow.target}${b.follow.enabled ? 1 : 0}` : ''}`;
 }

@@ -3,7 +3,7 @@ import { LineSegments2 } from 'three/examples/jsm/lines/LineSegments2.js';
 import { LineSegmentsGeometry } from 'three/examples/jsm/lines/LineSegmentsGeometry.js';
 import { LineMaterial } from 'three/examples/jsm/lines/LineMaterial.js';
 import { Scene, SceneObject, evalContext, armatureKey } from '../core/scene';
-import { evalArmature, boneLength } from '../core/armature';
+import { evalArmature, boneLength, constraintKey } from '../core/armature';
 import { weightColor } from '../core/skin';
 import { Mesh, parseKey } from '../core/mesh';
 import { evaluate, HEAVY_MODIFIERS } from '../core/modifiers';
@@ -416,7 +416,7 @@ export class Viewport {
     const rest = (isActive && mode === 'edit') || mode === 'weight';
     const posing = isActive && mode === 'pose';
     const objSel = mode === 'object' && scene.selected.has(o.id);
-    const key = `${m.version}|${rest}|${posing}|${objSel}|${isActive}|${arm.selected}|${arm.active}|` + arm.bones.map((b) => `${b.parent}:${b.head}:${b.tail}:${b.roll}:${b.pose.rot}:${b.pose.loc}:${b.pose.scale}:${b.ik ? JSON.stringify(b.ik) : ''}`).join(';');
+    const key = `${m.version}|${rest}|${posing}|${objSel}|${isActive}|${arm.selected}|${arm.active}|` + arm.bones.map((b) => `${b.parent}:${b.head}:${b.tail}:${b.roll}:${b.pose.rot}:${b.pose.loc}:${b.pose.scale}:${constraintKey(b)}:${b.shape ?? ''}`).join(';');
     if (v.bones && v.boneKey === key) return;
     v.boneKey = key;
     const ev = evalArmature(m, arm, !rest);
@@ -425,6 +425,10 @@ export class Viewport {
     const base = new THREE.Color(rest ? '#7d838f' : '#b8bcc6');
     const cSel = new THREE.Color('#59b8ff'), cAct = new THREE.Color('#a8deff');
     const cObj = new THREE.Color(isActive ? '#ffb347' : '#e08a2c');
+    const shapeCol: Record<string, THREE.Color> = { root: new THREE.Color('#e6e6e6'), ik: new THREE.Color('#ffcf4a'), pole: new THREE.Color('#d08cff'), torso: new THREE.Color('#7ee0a0') };
+    const cRel = new THREE.Color('#6d6f78');
+    const idle = new Set<number>();
+    for (const x of arm.bones) if (x.ik && !x.ik.enabled) { idle.add(x.ik.target); idle.add(x.ik.pole); }
     v.boneEnds = [];
     arm.bones.forEach((b, i) => {
       const L = boneLength(m, b) || 0.001;
@@ -436,7 +440,27 @@ export class Viewport {
       const ring = [P(r, y, 0), P(0, y, r), P(-r, y, 0), P(0, y, -r)];
       const segs: [THREE.Vector3, THREE.Vector3][] = [];
       for (let k = 0; k < 4; k++) segs.push([head, ring[k]], [ring[k], ring[(k + 1) % 4]], [ring[k], tail]);
-      const c = posing ? (i === arm.active && sel.has(i) ? cAct : sel.has(i) ? cSel : base) : objSel ? cObj : base;
+      let ctl = b.shape ? shapeCol[b.shape] : !b.deform ? shapeCol.ik : null;
+      // controls of limbs currently in FK are dimmed
+      if (ctl && idle.has(i)) ctl = ctl.clone().lerp(new THREE.Color('#3a3c42'), 0.6);
+      const c = posing ? (i === arm.active && sel.has(i) ? cAct : sel.has(i) ? cSel : ctl ?? base) : objSel ? cObj : ctl && !rest ? ctl.clone().lerp(base, 0.4) : base;
+      if (b.shape === 'pole' || b.shape === 'root') {
+        // controls draw as a diamond around the head so they read as handles, not bones
+        const s = b.shape === 'root' ? L * 0.35 : L * 0.5;
+        const d = [P(s, 0, 0), P(0, 0, s), P(-s, 0, 0), P(0, 0, -s)];
+        for (let k = 0; k < 4; k++) { const a = d[k], e = d[(k + 1) % 4]; pos.push(a.x, a.y, a.z, e.x, e.y, e.z); col.push(c.r, c.g, c.b, c.r, c.g, c.b); }
+      }
+      // dashed-looking relation line from a pole to the joint it aims
+      if (b.shape === 'pole' && !rest) {
+        const user = arm.bones.findIndex((x) => x.ik?.pole === i);
+        if (user >= 0) {
+          const j = new THREE.Vector3().setFromMatrixPosition(ev.posed[user]);
+          for (let k = 0; k < 8; k += 2) {
+            const a = head.clone().lerp(j, k / 8), e = head.clone().lerp(j, (k + 1) / 8);
+            pos.push(a.x, a.y, a.z, e.x, e.y, e.z); col.push(cRel.r, cRel.g, cRel.b, cRel.r, cRel.g, cRel.b);
+          }
+        }
+      }
       for (const [a, bb] of segs) { pos.push(a.x, a.y, a.z, bb.x, bb.y, bb.z); col.push(c.r, c.g, c.b, c.r, c.g, c.b); }
     });
     if (v.bones) { v.group.remove(v.bones); v.bones.geometry.dispose(); v.bones = null; }

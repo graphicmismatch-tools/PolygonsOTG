@@ -144,3 +144,26 @@ describe('edit ops', () => {
     expect(a.verts).not.toEqual(createPrimitive('cube').verts);
   });
 });
+
+describe('weights through new tools', () => {
+  const weighted = () => {
+    const m = createPrimitive('cube');
+    const g = m.groupIndex('bone', true);
+    m.verts.forEach((_, v) => m.setWeight(v, g, m.verts[v][1] > 0 ? 1 : 0.5));
+    return m;
+  };
+  it('array and solidify carry vertex weights', () => {
+    const a = arrayMod(weighted(), 0, 3, 1, 0, true);
+    expect(a.groups).toEqual(['bone']);
+    expect(a.verts.every((_, v) => a.weightsOf(v).length === 1)).toBe(true);
+    const s = solidify(weighted(), 0.1, -1, true);
+    expect(s.verts.every((p, v) => Math.abs(s.weightsOf(v)[0][1] - (p[1] > 0 ? 1 : 0.5)) < 1e-9)).toBe(true);
+  });
+  it('poke blends the face weights into the new centre', () => {
+    const m = weighted();
+    m.selF = new Set([0]); m.flush('face');
+    ops.pokeFaces(m);
+    const c = m.verts.length - 1;
+    expect(m.weightsOf(c)[0][1]).toBeCloseTo(0.75);
+  });
+});

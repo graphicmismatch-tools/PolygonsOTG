@@ -332,3 +332,13 @@ select.select { height: 32px; background: var(--bg); color: var(--fg); border: 1
 .view canvas.viewgizmo { position: absolute; inset: auto; top: 6px; right: 6px; z-index: 3; touch-action: none; cursor: grab; border-radius: 50%; }
 .view canvas.viewgizmo:active { cursor: grabbing; }
 @media (max-width: 700px) { .editbar { right: 88px; } }
+
+/* ---------------------------------------------------------------- rigging */
+.tplgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 6px; margin-bottom: 8px; }
+.tplbtn { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; text-align: left; padding: 8px 10px; min-height: 56px; border: 1px solid var(--rule); background: var(--bg); color: var(--fg); font: inherit; }
+.tplbtn b { font-weight: 600; }
+.tplbtn span { font-size: 11px; color: var(--fg3); }
+.tplbtn.on { border-color: var(--accent); background: var(--bg2); }
+.tplbtn.on b { color: var(--accent); }
+.row.wrap { flex-wrap: wrap; gap: 4px; }
+.check.disabled { opacity: 0.45; }
