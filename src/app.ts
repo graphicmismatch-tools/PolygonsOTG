@@ -1082,6 +1082,27 @@ export class App {
     this.status(`Added ${label}`);
   }
 
+  /** Add an unlit, upright image plane facing the camera's front (+Z), sized `size` on its long side. */
+  addReferenceImage(url: string, aspect: number, name = 'Reference') {
+    this.confirmModal();
+    if (this.mode !== 'object') this.setMode('object');
+    this.record('Add reference image');
+    const o = new SceneObject(this.scene.uniqueName(name.replace(/\s/g, '') || 'Reference'), createPrimitive('plane'));
+    const t = this.vp.cam.target;
+    const size = 4;
+    o.position = [round(t.x), round(t.y), round(t.z)];
+    o.rotation = [Math.PI / 2, 0, 0];
+    o.scale = aspect >= 1 ? [size / 2, 1, size / 2 / aspect] : [size / 2 * aspect, 1, size / 2];
+    o.material.texture = url;
+    o.material.unlit = true;
+    o.material.color = '#ffffff';
+    o.material.roughness = 1;
+    o.material.metalness = 0;
+    this.scene.add(o);
+    this.changed();
+    this.status('Added reference image (unlit plane; lower its opacity in Paint → Texture)');
+  }
+
   deleteObjects() {
     const objs = this.selectedObjects();
     if (!objs.length) return;
@@ -1441,6 +1462,36 @@ export class App {
     this.startParamOp('Smooth Vertices', [{ name: 'Factor', value: 0.5, min: 0, max: 1, step: 0.05, drag: 0.004 }, { name: 'Repeat', value: 1, min: 1, max: 20, step: 1, drag: 0.03, int: true }],
       (m, v) => ops.smoothVerts(m, ops.selectedVerts(m), v[0], v[1]));
   }
+  spin() {
+    const a = this.editObj;
+    if (!a) return;
+    if (!a.mesh.selE.size) { this.status('Select a profile (edges) to spin'); return; }
+    this.startParamOp('Spin', [
+      { name: 'Angle°', value: 360, min: -360, max: 360, step: 15, drag: 0.5 },
+      { name: 'Steps', value: 16, min: 1, max: 128, step: 1, drag: 0.05, int: true },
+      { name: 'Axis XYZ', value: 1, min: 0, max: 2, step: 1, drag: 0.02, int: true },
+    ], (m, v) => { if (!ops.spin(m, v[0], v[1], v[2] as 0 | 1 | 2)) this.status('Select a profile (edges) to spin'); });
+    this.selectMode = 'face'; this.emit('mode');
+  }
+  poke() {
+    const a = this.editObj;
+    if (!a || !a.mesh.selF.size) { this.status('Select faces to poke'); return; }
+    this.startParamOp('Poke Faces', [{ name: 'Offset', value: 0, min: -10, max: 10, step: 0.01, drag: 0.002 }], (m, v) => { ops.pokeFaces(m, v[0]); });
+  }
+  shrinkFatten() {
+    const a = this.editObj;
+    if (!a || !a.mesh.selV.size) { this.status('Select something first'); return; }
+    this.startParamOp('Shrink/Fatten', [{ name: 'Distance', value: 0.05, min: -10, max: 10, step: 0.01, drag: 0.002 }], (m, v) => ops.shrinkFatten(m, v[0]));
+  }
+  randomize() {
+    const a = this.editObj;
+    if (!a || !a.mesh.selV.size) { this.status('Select something first'); return; }
+    this.startParamOp('Randomize', [
+      { name: 'Amount', value: 0.02, min: 0, max: 10, step: 0.005, drag: 0.001 },
+      { name: 'Seed', value: 1, min: 0, max: 9999, step: 1, drag: 0.05, int: true },
+      { name: 'Normal only', value: 0, min: 0, max: 1, step: 1, drag: 0.02, int: true },
+    ], (m, v) => ops.randomizeVerts(m, v[0], v[1], v[2] === 1));
+  }
   duplicateElements() {
     const a = this.editObj;
     if (!a || !a.mesh.selV.size) return;
@@ -1578,6 +1629,7 @@ export class App {
     if (e.key === 'Delete' || (k === 'x' && !ctrl)) { if (this.mode === 'object') this.deleteObjects(); else if (this.isEditLike) this.deleteElements(); return; }
     if (k === 'g') return void this.startTransform('move', 'key');
     if (k === 'r' && !ctrl && !(this.isEditLike && e.shiftKey)) return void this.startTransform('rotate', 'key');
+    if (k === 's' && e.altKey && this.mode === 'edit') return this.shrinkFatten();
     if (k === 's' && !ctrl) return void this.startTransform('scale', 'key');
     if (k === 'a' && e.altKey) return this.selectNone();
     if (k === 'a' && !ctrl) return this.selectAll();

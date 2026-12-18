@@ -33,7 +33,7 @@ describe('primitives', () => {
       expect(closed(m)).toBe(true);
       expect(consistent(m)).toBe(true);
       expect(outward(m)).toBe(true);
-      expect(m.verts.length - m.edges.length + m.faces.length).toBe(p.type === 'torus' ? 0 : 2);
+      expect(m.verts.length - m.edges.length + m.faces.length).toBe(p.type === 'torus' || p.type === 'tube' ? 0 : 2);
     });
   }
 });

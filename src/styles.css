@@ -180,6 +180,12 @@ input[type='range']::-moz-range-thumb { width: 12px; height: 22px; background: v
 .tiny:active { background: var(--fg); color: var(--bg); }
 .mod { border: 1px solid var(--rule2); padding: 2px 8px 4px; margin-bottom: 6px; }
 .modhead { display: flex; align-items: center; gap: 4px; }
+.modhead .check { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.modhead .tiny { white-space: nowrap; }
+.mod .row.modrange { flex-wrap: nowrap; }
+.mod .row.modrange input[type=range] { flex: 1; min-width: 60px; }
+.mod .row.modrange input.num { width: 7ch; flex: none; }
+.mod .row.seg { flex-wrap: wrap; }
 .seg { display: flex; gap: 0; flex-wrap: wrap; }
 .segbtn { padding: 0 10px; background: var(--bg); border: 1px solid var(--rule); margin-right: -1px; min-height: 32px; }
 .segbtn.on { background: var(--accent); color: var(--on-accent); border-color: var(--accent); position: relative; z-index: 1; }

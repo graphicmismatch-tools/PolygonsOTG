@@ -2,7 +2,7 @@
 
 **A quick-and-dirty but competent low → medium poly 3D modeller for Android tablets and phones.**
 
-Polygons OTG is built around **vertex editing** rather than sculpting. It works with fingers, active styluses and mouse/keyboard alike. It has four workspaces modelled on Blender's, each with a smaller scope: **Object**, **Edit**, **Sculpt** and **UV**. The interface is terminal-style and monochrome, in a hue you choose.
+Polygons OTG is built around **vertex editing** rather than sculpting. It works with fingers, active styluses and mouse/keyboard alike. It has five workspaces modelled on Blender's, each with a smaller scope: **Object**, **Edit**, **Sculpt**, **UV** and **Paint**. Paint includes a full layered image editor for textures, for both pixel art and painterly work. The interface is terminal-style and monochrome, in a hue you choose.
 
 It runs as an Android app (Capacitor) and, from the same code, in any modern browser as an installable offline PWA.
 
@@ -11,16 +11,17 @@ It runs as an Android app (Capacitor) and, from the same code, in any modern bro
 ## Features
 
 ### Object mode
-- **Primitives:** cube, plane, grid, circle, UV sphere, ico sphere, cylinder, cone, torus and single vertex.
+- **Primitives:** cube, plane, grid, circle, UV sphere, ico sphere, quad sphere, cylinder, cone, torus, capsule, pyramid, tube/pipe, stairs and single vertex.
+- **Reference images:** Add mesh → Reference image places an unlit image plane you can model over. Its opacity is set in the material.
 - **Transforms:** move, rotate and scale with a gizmo or a drag-anywhere tool. There are X/Y/Z axis locks, typed values and snapping.
 - **Object tools:** duplicate, delete, join, apply transform, set origin, and flat/smooth shading.
-- **Properties panel:** an outliner, numeric location, rotation and scale fields, a modifier stack and a material. The material has a Respite-style colour picker, roughness, metalness and an image texture.
-- **Modifiers:** Mirror, Subdivision Surface, Remesh and Decimate. All of them can be applied.
+- **Properties panel:** an outliner, numeric location, rotation and scale fields, a modifier stack and a material. The material has a Respite-style colour picker, roughness, metalness, opacity, unlit shading and an image texture (a loaded file or a painted texture).
+- **Modifiers:** Mirror, Subdivision Surface, Array, Solidify, Simple Deform (twist, bend, taper, stretch), Smooth, Wave, Remesh and Decimate. The light ones update live while you drag their sliders. They can be reordered and applied.
 
 ### Edit mode (vertex / edge / face)
 - **Selecting:** tap, box, edge loop, edge ring, linked, grow, shrink, invert and all/none. You can drag vertices directly, and X-ray lets you select through the mesh.
 - **Modelling:** extrude (region, edges or a lone vertex), inset, loop cut and slide (multiple cuts), bevel (edges or vertices, rounded with segments) and knife. Also subdivide, connect vertices, merge (at centre or by distance), fill, bridge edge loops, and delete or dissolve.
-- **Mesh tools:** duplicate, separate, split, smooth, triangulate, flip and recalculate normals, and snap to X = 0.
+- **Mesh tools:** duplicate, separate, split, smooth, spin (lathe), poke faces, shrink/fatten, randomize, triangulate, flip and recalculate normals, and snap to X = 0.
 - **Editing aids:** proportional editing (smooth, sphere, linear, sharp or constant falloff, with the radius adjustable live), X-mirror editing and snapping.
 
 ### Sculpt mode
@@ -35,6 +36,17 @@ It runs as an Android app (Capacitor) and, from the same code, in any modern bro
 - **UV editing:** move, rotate and scale (with axis lock), flip, rotate 90°, weld, align, fit to 0–1, and island selection.
 - **Textures:** a checker preview and image textures. You can export the UV layout as a PNG.
 
+### Paint (texture painting and image editor)
+- **Views:** paint on the 3D model, on the flat texture, or both side by side. The 2D view has a UV wireframe overlay, a pixel grid, a tiled preview and a tile grid.
+- **Textures:** create one from the panel (16 px to 2048 px, pixel art or smooth, with a chosen background), load an image as a texture, or convert an existing image texture into an editable one. Objects with no UVs get a smart projection first.
+- **Layers:** up to 24 layers with normal, multiply, screen, overlay, add, darken and lighten blending, plus opacity, visibility, alpha lock, duplicate, merge down and flatten.
+- **Tools:** soft brush, pixel pencil (pixel-perfect corners, ordered dithering), eraser, smudge, blur, flood fill (tolerance, contiguous, sample merged), colour picker, line, rectangle, ellipse, gradient, rectangle select and move pixels.
+- **3D painting:** brush, pencil, eraser, picker and per-face fill work directly on the model. The brush size is measured in texels, so it matches the 2D view.
+- **Pixel-art workflow:** nearest-neighbour display, a palette extracted from the image, palette reduction with optional dithering, an outline tool, alpha threshold and seamless wrap painting for tiles.
+- **Painterly workflow:** pressure for size and opacity, hardness, flow and spacing, opacity that does not build up within a stroke, and mirror painting on X/Y.
+- **Adjust:** invert, desaturate, hue/saturation/lightness, brightness/contrast and posterize, with a live preview. The image can be flipped, rotated, resized (nearest, bilinear or box), cropped to the selection or given a new canvas size.
+- **Undo and saving:** each stroke is a compact undo step. Layers are autosaved on the device, stored in `.potg` projects as PNG, and exported in GLB files as the object's texture. PNG export flattens the visible layers.
+
 ### Remesh & decimate
 Use these as modifiers or as one-step actions (the globe button in the Object and Sculpt toolbars, or Edit → Mesh tools). The modes follow Blender's Remesh and Decimate modifiers and are implemented from the published algorithms:
 
@@ -46,6 +58,9 @@ Use these as modifiers or as one-step actions (the globe button in the Object an
 | Decimate · Collapse | Garland & Heckbert quadric error metrics | Cutting the face count by a ratio while keeping the shape |
 | Decimate · Un-subdivide | Labels each corner as original, edge or face-centre, then rebuilds the coarse faces | Undoing subdivision on quad grids |
 | Decimate · Planar | Merges faces within an angle limit into n-gons and dissolves collinear vertices | Hard-surface and CAD-style cleanup |
+
+### Performance
+Settings → Performance caps the 3D render resolution and turns anti-aliasing on or off (this takes effect after a restart). Devices with few CPU cores or little memory start with a lower cap and no anti-aliasing. Heavy modifiers (Remesh, Decimate) are skipped in edit mode and while dragging.
 
 ### Files
 - **Import:** OBJ, glTF/GLB and STL.
@@ -107,14 +122,16 @@ src/
   core/      mesh (n-gons, wire edges, seams, selection), edit ops, bevel, primitives,
              modifiers, remesh, decimate, dynamic topology, UV unwrap/packing, scene, undo
   render/    three.js viewport, GPU geometry builder, edit overlays, picking, gizmo
-  modes/     transform sessions, sculpt brushes, UV editor
+  modes/     transform sessions, sculpt brushes, UV editor, texture painter
+  paint/     layered image documents, brush engine, fills/shapes/gradients,
+             adjustments, 3D dab projection, canvas texture store, 2D texture editor
   input.ts   unified pointer gestures for touch / pen / mouse
   app.ts     application controller (modes, tools, selection, actions, keyboard)
   ui/        DOM UI: toolbars, chips, transform bar, properties panel, colour picker,
              theme, stylus test
   io/        OBJ / GLB / STL import and export, file access (Capacitor or browser)
 android/     Capacitor 8 Android project (stock BridgeActivity)
-tests/       vitest tests for the geometry kernel, bevel, remesh and decimate
+tests/       vitest tests for the geometry kernel, modifiers, bevel, remesh, decimate and painting
 ```
 
 The modelling kernel is plain TypeScript with no rendering dependency. three.js is only used for display.
@@ -126,6 +143,9 @@ The modelling kernel is plain TypeScript with no rendering dependency. three.js 
 - Bevel needs edges with faces on both sides. Corners where three or more bevelled edges meet get a flat patch.
 - The knife cuts in straight lines from edge to edge.
 - Edit mode stays responsive up to a few tens of thousands of faces on current tablets.
+- 3D painting tests the brush against every front-facing triangle near it, so very dense meshes (hundreds of thousands of faces) paint slowly. Paint a lower-resolution mesh, or paint in the 2D view.
+- Textures are limited to 4096 px on a side and 24 layers. Very large layered textures use a lot of memory on phones.
+- Spin uses the object origin as its pivot.
 
 ## References
 - Botsch & Kobbelt, *A Remeshing Approach to Multiresolution Modeling* (2004): isotropic remeshing.

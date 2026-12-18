@@ -26,7 +26,7 @@ const MODES: { id: AppMode; label: string; icon: string }[] = [
   { id: 'paint', label: 'Texture paint', icon: 'modePaint' },
 ];
 
-const MOD_NAMES: Record<string, string> = { mirror: 'Mirror', subsurf: 'Subdivision', remesh: 'Remesh', decimate: 'Decimate' };
+const MOD_NAMES: Record<string, string> = { mirror: 'Mirror', subsurf: 'Subdivision', remesh: 'Remesh', decimate: 'Decimate', array: 'Array', solidify: 'Solidify', deform: 'Simple deform', smooth: 'Smooth', wave: 'Wave' };
 
 const BRUSH_ICONS: Record<string, string> = {
   draw: 'brushDraw', clay: 'brushClay', inflate: 'brushInflate', smooth: 'brushSmooth',
@@ -315,7 +315,11 @@ export class UI {
     const transforms = () => this.group(this.btn('move', 'Move', T('move')), this.btn('rotate', 'Rotate', T('rotate')), this.btn('scale', 'Scale', T('scale')));
     if (mode === 'object') {
       this.rail.append(
-        this.group(this.menuBtn('add', 'Add mesh', () => PRIMITIVES.map((p) => ({ label: p.label, action: () => app.addPrimitive(p.type) })))),
+        this.group(this.menuBtn('add', 'Add mesh', () => [
+          ...PRIMITIVES.map((p) => ({ label: p.label, action: () => app.addPrimitive(p.type) })),
+          { separator: true, label: '' },
+          { label: 'Reference image…', hint: 'image plane', action: () => this.addReference() },
+        ])),
         transforms(),
         this.group(
           this.btn('duplicate', 'Duplicate', () => app.duplicateObjects()),
@@ -380,6 +384,10 @@ export class UI {
             { label: 'Separate to object', action: () => app.separate() },
             { label: 'Split (disconnect)', action: () => app.splitSel() },
             { label: 'Smooth vertices', action: () => app.smooth() },
+            { label: 'Spin (lathe)', hint: 'sweep edges around an axis', action: () => app.spin() },
+            { label: 'Poke faces', action: () => app.poke() },
+            { label: 'Shrink / fatten', hint: 'Alt+S', action: () => app.shrinkFatten() },
+            { label: 'Randomize', action: () => app.randomize() },
             { label: 'Merge by distance', action: () => app.mergeByDistance() },
             { label: 'Triangulate', action: () => app.triangulate() },
             { label: 'Flip normals', action: () => app.flipNormals() },
@@ -709,6 +717,12 @@ export class UI {
         const head = h('div', { class: 'modhead' },
           h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: md.enabled, onchange: (e: Event) => { app.record('Toggle modifier'); md.enabled = (e.target as HTMLInputElement).checked; app.changed(); } }), MOD_NAMES[md.type]),
           h('div', { class: 'spacer' }),
+          a.modifiers.indexOf(md) > 0 ? h('button', { class: 'iconbtn small', tip: 'Move up the stack', onclick: () => {
+            const i = a.modifiers.indexOf(md);
+            if (i <= 0) return;
+            app.record('Reorder modifiers');
+            a.modifiers.splice(i, 1); a.modifiers.splice(i - 1, 0, md); app.changed();
+          } }, '↑') : null,
           h('button', { class: 'tiny', onclick: () => app.applyModifiers(md.id) }, 'Apply'),
           h('button', { class: 'iconbtn small', tip: 'Remove modifier', onclick: () => { app.record('Remove modifier'); a.modifiers = a.modifiers.filter((x) => x !== md); app.changed(); } }, icon('trash', 16)),
         );
@@ -717,7 +731,8 @@ export class UI {
           body = h('div', { class: 'row seg' }, ['X', 'Y', 'Z'].map((l, i) => h('button', { class: `segbtn${md.axis === i ? ' on' : ''}`, onclick: () => { app.record('Mirror axis'); md.axis = i as 0 | 1 | 2; app.changed(); } }, l)));
         } else if (md.type === 'subsurf') {
           body = h('div', { class: 'row seg' }, h('span', { class: 'vlabel' }, 'Levels'), [1, 2, 3].map((l) => h('button', { class: `segbtn${md.levels === l ? ' on' : ''}`, onclick: () => { app.record('Subdiv levels'); md.levels = l; app.changed(); } }, String(l))));
-        } else body = this.heavyModifierBody(md);
+        } else if (md.type === 'remesh' || md.type === 'decimate') body = this.heavyModifierBody(md);
+        else body = this.shapeModifierBody(md);
         return h('div', { class: 'mod' }, head, body);
       }));
       const addMod: HTMLButtonElement = h('button', { class: 'tiny', onclick: () => showMenu(addMod, [
@@ -725,6 +740,11 @@ export class UI {
         { label: 'Subdivision surface', action: () => app.addModifier('subsurf') },
         { label: 'Remesh', hint: 'voxel / blocks / isotropic', action: () => app.addModifier('remesh') },
         { label: 'Decimate', hint: 'collapse / un-subdiv / planar', action: () => app.addModifier('decimate') },
+        { label: 'Array', hint: 'repeat along an axis', action: () => app.addModifier('array') },
+        { label: 'Solidify', hint: 'give surfaces thickness', action: () => app.addModifier('solidify') },
+        { label: 'Simple deform', hint: 'twist / bend / taper / stretch', action: () => app.addModifier('deform') },
+        { label: 'Smooth', hint: 'relax vertices', action: () => app.addModifier('smooth') },
+        { label: 'Wave', hint: 'sine displacement', action: () => app.addModifier('wave') },
       ], 'Add modifier') }, '+ Add modifier');
       const evalFaces = app.vp.view(a.id)?.evalMesh?.faces.length;
       const resultRow = a.modifiers.some((m) => m.enabled) && evalFaces !== undefined
@@ -746,10 +766,16 @@ export class UI {
       const metal = h('input', { type: 'range', min: '0', max: '1', step: '0.01', value: String(a.material.metalness) }) as HTMLInputElement;
       metal.addEventListener('input', () => { a.material.metalness = +metal.value; app.redraw(); });
       metal.addEventListener('change', () => app.changed());
+      const opac = h('input', { type: 'range', min: '0', max: '1', step: '0.01', value: String(a.material.opacity ?? 1) }) as HTMLInputElement;
+      let opRec = false;
+      opac.addEventListener('input', () => { if (!opRec) { app.record('Opacity'); opRec = true; } a.material.opacity = +opac.value; app.redraw(); });
+      opac.addEventListener('change', () => { opRec = false; app.changed(); });
       this.panel.append(sec('Material',
         color,
         h('div', { class: 'row' }, h('span', { class: 'vlabel' }, 'Rough'), rough),
         h('div', { class: 'row' }, h('span', { class: 'vlabel' }, 'Metal'), metal),
+        h('div', { class: 'row' }, h('span', { class: 'vlabel' }, 'Opacity'), opac),
+        h('div', { class: 'row' }, h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: !!a.material.unlit, onchange: (e: Event) => { app.record('Unlit'); a.material.unlit = (e.target as HTMLInputElement).checked; app.changed(); } }), 'Unlit (shadeless)')),
         h('div', { class: 'row' },
           h('button', { class: 'tiny', onclick: () => this.loadTexture() }, a.material.texture ? 'Replace texture' : 'Load texture'),
           a.material.texture ? h('button', { class: 'tiny', onclick: () => this.setTexture(null) }, 'Remove') : null),
@@ -757,6 +783,60 @@ export class UI {
       ));
     }
     this.panel.scrollTop = this.panelScroll;
+  }
+
+  /** Settings UI for the lightweight shape modifiers (live while dragging sliders). */
+  private shapeModifierBody(md: Modifier): Node {
+    const app = this.app;
+    const seg = <T extends string | number>(label: string, opts: [T, string][], cur: T | undefined, set: (v: T) => void) =>
+      h('div', { class: 'row seg' }, h('span', { class: 'vlabel' }, label), opts.map(([v, l]) => h('button', { class: `segbtn${cur === v ? ' on' : ''}`, onclick: () => { app.record(label); set(v); app.changed(); } }, l)));
+    const check = (label: string, v: boolean | undefined, set: (x: boolean) => void) =>
+      h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: !!v, onchange: (e: Event) => { app.record(label); set((e.target as HTMLInputElement).checked); app.changed(); } }), label);
+    /** Range slider that updates live and records one undo step per drag; the number box accepts any value. */
+    const range = (label: string, v: number, min: number, max: number, step: number, set: (x: number) => void) => {
+      const r = h('input', { type: 'range', min: String(min), max: String(max), step: String(step), value: String(Math.min(max, Math.max(min, v))) }) as HTMLInputElement;
+      const box = h('input', { class: 'num', type: 'text', inputmode: 'decimal', value: fmt(v, 3) }) as HTMLInputElement;
+      let recorded = false;
+      r.addEventListener('input', () => {
+        if (!recorded) { app.record(label); recorded = true; }
+        set(+r.value); box.value = fmt(+r.value, 3); app.redraw();
+      });
+      r.addEventListener('change', () => { recorded = false; app.changed(); });
+      box.addEventListener('change', () => { const x = parseFloat(box.value); if (isFinite(x)) { app.record(label); set(x); app.changed(); } });
+      return h('div', { class: 'row modrange' }, h('span', { class: 'vlabel' }, label), r, box);
+    };
+    const axis = (label = 'Axis') => seg(label, [[0, 'X'], [1, 'Y'], [2, 'Z']] as [0 | 1 | 2, string][], md.axis ?? 0, (v) => (md.axis = v));
+    switch (md.type) {
+      case 'array':
+        return h('div', {}, axis(),
+          range('Count', md.count ?? 3, 1, 32, 1, (x) => (md.count = Math.max(1, Math.round(x)))),
+          range('Relative', md.relOffset ?? 1, -3, 3, 0.01, (x) => (md.relOffset = x)),
+          range('Constant', md.constOffset ?? 0, -2, 2, 0.01, (x) => (md.constOffset = x)),
+          check('Merge touching vertices', md.merge, (x) => (md.merge = x)));
+      case 'solidify':
+        return h('div', {},
+          range('Thickness', md.thickness ?? 0.05, 0, 1, 0.001, (x) => (md.thickness = x)),
+          range('Offset', md.offset ?? -1, -1, 1, 0.01, (x) => (md.offset = x)),
+          check('Fill rim', md.rim, (x) => (md.rim = x)));
+      case 'deform': {
+        const mode = md.deformMode ?? 'twist';
+        const angular = mode === 'twist' || mode === 'bend';
+        return h('div', {},
+          seg('Mode', [['twist', 'Twist'], ['bend', 'Bend'], ['taper', 'Taper'], ['stretch', 'Stretch']], mode, (v) => { md.deformMode = v; md.amount = v === 'twist' || v === 'bend' ? 45 : 0.5; }),
+          axis(),
+          angular ? range('Angle°', md.amount ?? 45, -360, 360, 1, (x) => (md.amount = x))
+            : range('Factor', md.amount ?? 0.5, -2, 2, 0.01, (x) => (md.amount = x)));
+      }
+      case 'smooth':
+        return h('div', {},
+          range('Factor', md.amount ?? 0.5, 0, 1, 0.01, (x) => (md.amount = x)),
+          range('Repeat', md.iterations ?? 4, 1, 30, 1, (x) => (md.iterations = Math.round(x))));
+      case 'wave':
+        return h('div', {}, axis('Along'),
+          range('Height', md.amount ?? 0.1, -1, 1, 0.005, (x) => (md.amount = x)),
+          range('Length', md.width ?? 1, 0.05, 5, 0.01, (x) => (md.width = x)));
+      default: return h('div', {});
+    }
   }
 
   /** Settings UI for the remesh / decimate modifiers. Changes recompute after a frame so a busy hint shows. */
@@ -834,6 +914,16 @@ export class UI {
     const f = await openFile('image/*');
     if (!f) return;
     this.setTexture(await readAsDataURL(f));
+  }
+
+  private async addReference() {
+    const f = await openFile('image/*');
+    if (!f) return;
+    const url = await readAsDataURL(f);
+    const img = new Image();
+    img.onload = () => this.app.addReferenceImage(url, img.naturalWidth / Math.max(1, img.naturalHeight), f.name.replace(/\.[^.]+$/, ''));
+    img.onerror = () => this.app.status('Could not read that image');
+    img.src = url;
   }
 
   private setTexture(url: string | null) {
@@ -932,7 +1022,14 @@ export class UI {
       ['Proportional', 'Chip or O toggles; while moving use −/+ in the bar, the mouse wheel or [ ]'],
       ['Knife', 'Drag a straight line across faces; repeat for more cuts'],
       ['Remesh / decimate', 'Modifiers in the panel, or one-shot from the globe menu (Object & Sculpt rail, Edit → Mesh tools)'],
-      ['Keys', 'Tab edit · G/R/S + X/Y/Z · E extrude · I inset · Ctrl+B bevel · K knife · O proportional · Ctrl+R loop cut · M merge · F fill · J connect · L linked · U unwrap · A all · X delete · Shift+D duplicate · Ctrl+Z undo'],
+      ['Paint: views', 'Split, 2D-only or 3D-only from the layout chip. Paint on the model or on the flat texture'],
+      ['Paint: 2D canvas', 'One finger / pen paints · two fingers pan + zoom · barrel button or middle mouse pans'],
+      ['Paint: pixel art', 'Turn on Pixel art for a crisp pixel grid; the pixel pencil has pixel-perfect lines and dither'],
+      ['Paint: layers', 'Layers button on the rail: blend modes, opacity, alpha lock, merge, reorder'],
+      ['Paint keys', 'B brush · P pencil · E eraser · G fill · I picker · S smudge · L line · U rect · O ellipse · D gradient · M select · V move · X swap colours · [ ] size · Esc deselect'],
+      ['Modifiers', 'Mirror, Subdivision, Array, Solidify, Simple deform, Smooth, Wave, Remesh, Decimate; ↑ reorders'],
+      ['Spin / poke', 'Edit → Mesh tools. Spin sweeps the selected edges around the object origin (lathe)'],
+      ['Keys', 'Tab edit · G/R/S + X/Y/Z · Alt+S shrink/fatten · E extrude + X/Y/Z · E extrude · I inset · Ctrl+B bevel · K knife · O proportional · Ctrl+R loop cut · M merge · F fill · J connect · L linked · U unwrap · A all · X delete · Shift+D duplicate · Ctrl+Z undo'],
       ['Mouse', 'Left select/box · Middle orbit · Shift+Middle / Right pan · Wheel zoom'],
     ];
     dialog('Gestures & shortcuts', h('table', { class: 'help' }, rows.map(([a, b]) => h('tr', {}, h('td', {}, a), h('td', {}, b)))));
