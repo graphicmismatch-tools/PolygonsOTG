@@ -1,4 +1,5 @@
-import { App, SelOp } from '../app';
+import { App, SelOp, ShapePlane, SHAPE_PLANE_LABEL } from '../app';
+import { ShapeKind, SHAPE_LABEL } from '../core/shape';
 import { AppMode } from '../render/viewport';
 import { h, clear, icon, showMenu, MenuItem, dialog, toast, installTooltips } from './dom';
 import { Theme, loadTheme, saveTheme, applyTheme, canvasColors, HUE_PRESETS, DEFAULT_THEME } from './theme';
@@ -111,7 +112,12 @@ export class UI {
 
     const app = this.app;
     app.on('mode', () => { this.renderAll(); });
-    app.on('change', () => { this.renderPanel(); this.renderStatus(); this.renderEditBar(); this.renderTimeline(); });
+    app.on('change', () => {
+      this.renderPanel(); this.renderStatus(); this.renderEditBar(); this.renderTimeline();
+      // the top bar's mode tabs depend on what is selected (armatures get Pose, meshes get Sculpt/UV/Paint…)
+      if (this.topKey() !== this.lastTopKey) this.renderTop();
+    });
+    app.on('shape', () => { this.renderEditBar(); this.renderStatus(); });
     app.on('modal', () => this.renderModal());
     app.on('history', () => this.renderTop());
     app.on('status', () => this.renderStatus());
@@ -178,8 +184,16 @@ export class UI {
   }
 
   /* ================================================================ top bar */
+  private lastTopKey = '';
+  /** Everything the top bar shows: re-render it only when one of these changes. */
+  private topKey() {
+    const app = this.app, a = app.active, hs = app.history;
+    return [app.mode, a?.id ?? '', a?.name ?? '', !!a?.armature, hs.canUndo, hs.canRedo, hs.undoLabel ?? '', !!app.modal, app.settings.panelOpen].join('|');
+  }
+
   renderTop() {
     const app = this.app;
+    this.lastTopKey = this.topKey();
     clear(this.topbar);
     const menuBtn = h('button', { class: 'iconbtn', tip: 'Menu', onclick: () => this.mainMenu(menuBtn) }, icon('menu'));
     const isArm = !!app.active?.armature;
@@ -456,6 +470,7 @@ export class UI {
             { label: 'Armature', hint: 'single bone', action: () => app.addArmature() },
           ]),
           this.menuBtn('rig', 'Rig', () => this.rigItems()),
+          this.btn('drawShape', 'Draw a shape & extrude it', () => app.setShapeTool(!app.shapeTool), { active: app.shapeTool, toggle: true }),
         ),
         transforms(),
         this.group(
@@ -802,6 +817,24 @@ export class UI {
       this.editBar.append(...items);
       return;
     }
+    if (app.mode === 'object' && app.shapeTool) {
+      const kinds: [ShapeKind, string][] = [['free', 'shapeFree'], ['poly', 'shapePoly'], ['rect', 'shapeRect'], ['circle', 'shapeCircle']];
+      for (const [k, ic] of kinds) items.push(chip(ic, app.shapeOpts.kind === k, () => app.setShapeKind(k), `${SHAPE_LABEL[k]} shape`));
+      items.push(sep());
+      const planes: [ShapePlane, string, string][] = [['ground', 'planeGround', 'on the ground'], ['view', 'planeView', 'facing the view'], ['surface', 'planeSurface', 'on an object’s face']];
+      for (const [pl, ic, t] of planes) items.push(chip(ic, app.shapeOpts.plane === pl, () => app.setShapePlane(pl), `Draw ${t} (${SHAPE_PLANE_LABEL[pl]})`));
+      items.push(sep(), chip('snap', app.settings.snap.enabled, () => { app.settings.snap.enabled = !app.settings.snap.enabled; this.renderEditBar(); }, `Snap corners to the grid (${app.settings.snap.move})`));
+      const d = app.draft;
+      if (d && d.kind === 'poly' && d.pts.length) {
+        items.push(sep(),
+          chip('undo', false, () => app.undoDraftPoint(), 'Remove the last corner'),
+          chip('close', false, () => app.cancelDraft(), 'Discard this shape (Esc)'),
+          h('button', { class: `chip${d.pts.length >= 3 ? ' on' : ''}`, tip: 'Close the shape (Enter)', disabled: d.pts.length < 3, onclick: () => app.closeDraft() }, icon('check', 20)));
+      }
+      items.push(sep(), chip('selSet', false, () => app.setShapeTool(false), 'Done: back to selecting (Esc)'));
+      this.editBar.append(...items);
+      return;
+    }
     if (edit) {
       items.push(
         chip('vert', app.selectMode === 'vert', () => app.setSelectMode('vert'), armEdit ? 'Joint select (1)' : 'Vertex select (1)'),
@@ -1057,6 +1090,11 @@ export class UI {
     if (app.isEditLike && app.active?.armature) return 'Tap joints or bones · drag a joint to move it · Extrude (E) grows a child bone from the selected joint';
     if (app.mode === 'sculpt' && app.brush.dyntopo) return (pen ? 'Pen sculpts' : 'Drag on mesh to sculpt') + ' · dynamic topology adds detail under the brush (Detail slider)';
     if (app.mode === 'sculpt') return pen ? 'Pen sculpts (pressure) · fingers navigate' : 'Drag on mesh to sculpt · drag off mesh to orbit · 2 fingers pan/zoom';
+    if (app.mode === 'object' && app.shapeTool) {
+      const k = app.shapeOpts.kind, d = app.draft;
+      const what = k === 'poly' && d?.pts.length ? (d.pts.length >= 3 ? 'Tap the next corner · tap the first corner, ✓ or Enter to close' : 'Tap the next corner') : app.shapeHint();
+      return `${SHAPE_LABEL[k]} on ${SHAPE_PLANE_LABEL[app.shapeOpts.plane].toLowerCase()}: ${what} · then drag to set the depth · 2 fingers pan/zoom · orbit with the nav buttons`;
+    }
     if (app.tool === 'loopcut') return 'Tap an edge to insert an edge loop';
     if (app.tool === 'knife') return 'Knife: drag a line across faces to cut · starts/ends snap to vertices · 2 fingers navigate';
     if (app.isEditLike) return pen ? 'Pen: tap select, drag empty = box, drag vertex = move · fingers navigate' : 'Tap select · drag vertex to move · hold+drag box select · 1 finger orbit · 2 fingers pan/zoom · 2-finger tap undo';
@@ -1577,6 +1615,7 @@ export class UI {
       ['Paint: layers', 'Layers button on the rail: blend modes, opacity, alpha lock, merge, reorder'],
       ['Paint keys', 'B brush · P pencil · E eraser · G fill · I picker · S smudge · L line · U rect · O ellipse · D gradient · M select · V move · X swap colours · [ ] size · Esc deselect'],
       ['Modifiers', 'Mirror, Subdivision, Array, Solidify, Simple deform, Smooth, Wave, Boolean, Remesh, Decimate; ↑ reorders'],
+      ['Draw shape & extrude', 'Object rail → Draw shape (outline with an arrow): pick Freehand, Polygon, Rectangle or Circle and draw on the Ground, facing the View, or on an object’s Surface · then drag to set the depth; Taper, Smooth / Round / Segments and Both sides are in the bar · on a surface, Result = cut makes a hole or pocket, union grows a boss · Snap chip snaps corners to the grid · 2 fingers pan/zoom while drawing'],
       ['Booleans (CAD)', 'Select the cutter(s), then the object to cut last · Boolean menu (two squares) → Difference / Union / Intersect, or Live boolean to keep it editable (cutters turn into wireframes you can still move)'],
       ['Slice / parts', 'Slice button cuts along X/Y/Z at any position, keeps either half or both, caps the cut · Separate parts splits pieces into objects · Measure shows size, area and volume'],
       ['Edit-mode boolean', 'Mesh tools → Boolean with selection: the selected faces cut (or merge with) the rest of the mesh'],

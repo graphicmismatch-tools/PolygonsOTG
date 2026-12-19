@@ -12,7 +12,8 @@ import * as ops from './core/ops';
 import * as uvOps from './core/uv';
 import { createPrimitive, PrimitiveType, PRIMITIVES } from './core/primitives';
 import { evaluate, newModifier, ModifierType } from './core/modifiers';
-import { V3 } from './core/vec';
+import { V2, V3 } from './core/vec';
+import { ShapeKind, SHAPE_LABEL, simplify, chaikin, dedupe, rectOutline, circleOutline, extrudeOutline, signedArea2, selfIntersects } from './core/shape';
 import { Viewport, AppMode, v3 } from './render/viewport';
 import { Gizmo, GizmoKind, GizmoHandle, segDist } from './render/overlay';
 import { Gestures, PInfo, ToolHandler } from './input';
@@ -27,6 +28,13 @@ import { PAINT_TOOLS } from './modes/paint';
 
 export type SelOp = 'set' | 'add' | 'sub';
 export type EditTool = 'select' | 'loopcut' | 'knife';
+/** Where the Draw shape tool puts its outline. */
+export type ShapePlane = 'ground' | 'view' | 'surface';
+export const SHAPE_PLANE_LABEL: Record<ShapePlane, string> = { ground: 'Ground', view: 'View', surface: 'Surface' };
+
+interface DrawPlane { o: THREE.Vector3; u: THREE.Vector3; v: THREE.Vector3; n: THREE.Vector3; host: SceneObject | null }
+/** A shape being drawn: free = samples, poly = corners, rect = two corners, circle = centre + rim point (plane coords). */
+interface ShapeDraft { plane: DrawPlane; kind: ShapeKind; pts: V2[]; cursor: V2 | null }
 
 export interface Settings {
   mirrorX: boolean;
@@ -65,6 +73,10 @@ export class App {
   selectMode: SelectMode = 'vert';
   selOp: SelOp = 'set';
   tool: EditTool = 'select';
+  /** Object mode: drags draw a 2D outline that is then extruded. */
+  shapeTool = false;
+  shapeOpts: { kind: ShapeKind; plane: ShapePlane } = { kind: 'free', plane: 'ground' };
+  draft: ShapeDraft | null = null;
   brush: BrushSettings = defaultBrush();
   wbrush: WeightBrush = defaultWeightBrush();
   /** Vertex group (bone name) painted in weight mode. */
@@ -269,6 +281,7 @@ export class App {
 
   undo() {
     if (this.modal) { this.cancelModal(); return; }
+    if (this.draft) { this.undoDraftPoint(); return; }
     const s = this.history.undo();
     if (s) { this.afterRestore(); this.status(`Undo ${s.label}`); }
   }
@@ -310,6 +323,7 @@ export class App {
     }
     this.mode = m;
     this.tool = 'select';
+    if (m !== 'object') { this.shapeTool = false; this.draft = null; }
     this.preselect = null;
     this.loopPreview = null;
     if (m === 'uv') this.vp.settings.checker = !a?.material.image && !a?.material.texture;
@@ -645,6 +659,9 @@ export class App {
       };
     }
 
+    // 2a. draw shape: drags / taps draw an outline on a plane
+    if (this.mode === 'object' && this.shapeTool) return this.shapeHandler(x, y, p);
+
     // 2b. knife: any single-pointer drag draws a cut line
     if (this.isEditLike && this.tool === 'knife') return this.knifeHandler(x, y, p);
 
@@ -832,6 +849,11 @@ export class App {
 
   private onHover(x: number, y: number, p: PInfo | null) {
     this.hover = p && x >= 0 ? { x, y, type: p.type } : null;
+    if (this.draft?.kind === 'poly' && !this.modal) {
+      this.draft.cursor = this.hover ? this.toPlane(this.draft.plane, x, y) : null;
+      this.vp.requestRender();
+      return;
+    }
     if (this.mode === 'paint') { this.painter.hover3D(this.hover ? x : -1, y); this.vp.requestRender(); return; }
     // gizmo hot state
     const prevHot = this.gizmo.hot;
@@ -1057,7 +1079,7 @@ export class App {
     ctx.clearRect(0, 0, this.overlayCanvas.width, this.overlayCanvas.height);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     // gizmo
-    const showGizmo = this.settings.gizmo !== 'none' && (this.mode === 'object' || this.isEditLike || this.mode === 'pose') && (!this.modal || (this.modal.kind === 'transform' && this.modal.flavor === 'drag'));
+    const showGizmo = this.settings.gizmo !== 'none' && !(this.mode === 'object' && this.shapeTool) && (this.mode === 'object' || this.isEditLike || this.mode === 'pose') && (!this.modal || (this.modal.kind === 'transform' && this.modal.flavor === 'drag'));
     const pivot = showGizmo ? (this.modal?.kind === 'transform' ? this.modal.session.pivot.clone().applyMatrix4(this.modal.session.matrix()) : this.selectionPivot()) : null;
     this.gizmo.update(this.vp, pivot, this.settings.gizmo);
     this.gizmo.draw(ctx, this.activeHandle);
@@ -1120,6 +1142,7 @@ export class App {
       ctx.fillStyle = '#ffe14d';
       for (const h of k.hits) ctx.fillRect(h.x - 3.5, h.y - 3.5, 7, 7);
     }
+    if (this.draft) this.drawDraft(ctx);
     // proportional editing radius
     if (this.modal?.kind === 'transform' && this.modal.session.target.kind === 'verts' && this.modal.session.target.prop) {
       const s = this.modal.session;
@@ -1188,6 +1211,292 @@ export class App {
       res.push([a.mesh.verts[e[0]], a.mesh.verts[e[1]]]);
     }
     return res;
+  }
+
+
+  /* ================================================================ draw shape */
+  setShapeTool(on: boolean) {
+    this.confirmModal();
+    if (on && this.mode !== 'object') this.setMode('object');
+    if (on && this.mode !== 'object') return;
+    this.shapeTool = on;
+    this.draft = null;
+    this.emit('mode');
+    this.redraw();
+    if (on) this.status(this.shapeHint(), 5000);
+  }
+  setShapeKind(k: ShapeKind) {
+    this.confirmModal();
+    this.shapeOpts.kind = k;
+    this.draft = null;
+    this.emit('mode');
+    this.redraw();
+    this.status(this.shapeHint(), 4000);
+  }
+  setShapePlane(pl: ShapePlane) {
+    this.confirmModal();
+    this.shapeOpts.plane = pl;
+    this.draft = null;
+    this.emit('mode');
+    this.redraw();
+    this.status(pl === 'ground' ? 'Draw on the ground (Y = 0)' : pl === 'view' ? 'Draw facing the camera, through the view centre' : 'Draw on the face you start on: then cut into it or add to it', 4000);
+  }
+  shapeHint() {
+    const k = this.shapeOpts.kind;
+    return k === 'free' ? 'Draw a closed loop with one finger' : k === 'poly' ? 'Tap the corners; tap the first one (or ✓) to close' : k === 'rect' ? 'Drag from corner to corner' : 'Drag from the centre outwards';
+  }
+
+  /** Drawing plane under a screen point for the current plane setting. */
+  private makePlane(x: number, y: number): DrawPlane {
+    const cam = this.vp.cam.camera;
+    cam.updateMatrixWorld();
+    const right = new THREE.Vector3().setFromMatrixColumn(cam.matrixWorld, 0).normalize();
+    const back = new THREE.Vector3().setFromMatrixColumn(cam.matrixWorld, 2).normalize();
+    const frame = (o: THREE.Vector3, n: THREE.Vector3, host: SceneObject | null): DrawPlane => {
+      let u = right.clone().addScaledVector(n, -right.dot(n));
+      if (u.lengthSq() < 1e-6) u = new THREE.Vector3().setFromMatrixColumn(cam.matrixWorld, 1).addScaledVector(n, -n.dot(new THREE.Vector3().setFromMatrixColumn(cam.matrixWorld, 1)));
+      u.normalize();
+      // axis-aligned plane: line u up with a world axis too, so grid snapping matches the grid
+      if (Math.max(Math.abs(n.x), Math.abs(n.y), Math.abs(n.z)) > 0.999) u = snapAxis(u, 0.6) ?? u;
+      const v = n.clone().cross(u).normalize();
+      return { o, u, v, n, host };
+    };
+    const pl = this.shapeOpts.plane;
+    if (pl === 'surface') {
+      const hit = this.vp.pickObject(this.scene, x, y);
+      if (hit?.normal && !hit.obj.armature && hit.obj.mesh.faces.length) {
+        const n = hit.normal.clone();
+        if (n.dot(back) < 0 && hit.obj.display === 'wire') n.negate();
+        return frame(hit.point.clone(), n, hit.obj);
+      }
+    }
+    const dir = this.vp.ray(x, y).ray.direction;
+    if (pl !== 'view' && Math.abs(dir.y) > 0.12 && Math.abs(back.y) > 0.12) return frame(new THREE.Vector3(), new THREE.Vector3(0, 1, 0), null);
+    // view plane through the orbit centre; snaps to the world axes in front / side / top views
+    const n = snapAxis(back, 0.978) ?? back.clone();
+    return frame(this.vp.cam.target.clone(), n, null);
+  }
+
+  /** Screen point → plane coordinates (snapped to the grid step when snapping is on). */
+  private toPlane(pl: DrawPlane, x: number, y: number, snap = true): V2 | null {
+    const hit = this.vp.ray(x, y).ray.intersectPlane(new THREE.Plane().setFromNormalAndCoplanarPoint(pl.n, pl.o), new THREE.Vector3());
+    if (!hit) return null;
+    const d = hit.sub(pl.o);
+    let a = d.dot(pl.u), b = d.dot(pl.v);
+    if (snap && this.settings.snap.enabled) { const s = this.settings.snap.move; a = Math.round(a / s) * s; b = Math.round(b / s) * s; }
+    return [a, b];
+  }
+  private planeWorld(pl: DrawPlane, p: V2) { return pl.o.clone().addScaledVector(pl.u, p[0]).addScaledVector(pl.v, p[1]); }
+  private planeScreen(pl: DrawPlane, p: V2) { return this.vp.project(this.planeWorld(pl, p)); }
+  /** Screen pixels per plane unit near a plane point. */
+  private planePx(pl: DrawPlane, p: V2) {
+    const a = this.planeScreen(pl, p), b = this.planeScreen(pl, [p[0] + 1, p[1]]), c = this.planeScreen(pl, [p[0], p[1] + 1]);
+    return Math.max(1e-6, Math.hypot(b.x - a.x, b.y - a.y), Math.hypot(c.x - a.x, c.y - a.y));
+  }
+
+  private shapeHandler(x: number, y: number, p: PInfo): ToolHandler {
+    const none: ToolHandler = { move() {}, end() {}, cancel() {} };
+    const kind = this.shapeOpts.kind;
+    if (this.draft && this.draft.kind !== kind) this.draft = null;
+    if (kind === 'poly') {
+      const d = this.draft ?? { plane: this.makePlane(x, y), kind, pts: [], cursor: null };
+      const q0 = this.toPlane(d.plane, x, y);
+      if (!q0) return none;
+      this.draft = d;
+      d.cursor = q0;
+      this.vp.requestRender();
+      const r = this.pickRadius(p) + 4;
+      const near = (q: V2, i: number) => { if (!d.pts[i]) return false; const s = this.planeScreen(d.plane, d.pts[i]), c = this.planeScreen(d.plane, q); return Math.hypot(s.x - c.x, s.y - c.y) <= r; };
+      return {
+        move: (mx, my) => { const q = this.toPlane(d.plane, mx, my); if (q) { d.cursor = q; this.vp.requestRender(); } },
+        end: () => {
+          const q = d.cursor;
+          d.cursor = p.type === 'touch' ? null : q;
+          if (!q) return;
+          if (d.pts.length >= 3 && (near(q, 0) || near(q, d.pts.length - 1))) { this.closeDraft(); return; }
+          if (d.pts.length && near(q, d.pts.length - 1)) { this.vp.requestRender(); return; }
+          d.pts.push(q);
+          this.emit('shape');
+          this.vp.requestRender();
+          if (d.pts.length === 1) this.status('Tap the next corner · tap the first corner or ✓ to close', 4000);
+        },
+        // a second finger (navigation) keeps the corners placed so far
+        cancel: () => { d.cursor = null; this.vp.requestRender(); },
+      };
+    }
+    const plane = this.makePlane(x, y);
+    const q0 = this.toPlane(plane, x, y, kind !== 'free');
+    if (!q0) { this.status('Can’t draw there: turn the view or pick another plane', 3000); return none; }
+    const d: ShapeDraft = { plane, kind, pts: [q0, q0], cursor: null };
+    this.draft = d;
+    let last = { x, y };
+    return {
+      move: (mx, my) => {
+        if (kind === 'free') {
+          if (Math.hypot(mx - last.x, my - last.y) < 3) return;
+          const q = this.toPlane(plane, mx, my, false);
+          if (!q) return;
+          last = { x: mx, y: my };
+          d.pts.push(q);
+        } else {
+          const q = this.toPlane(plane, mx, my);
+          if (q) d.pts[1] = q;
+        }
+        this.vp.requestRender();
+      },
+      end: (ex, ey) => {
+        if (kind === 'free') {
+          if (Math.hypot(ex - x, ey - y) < 4 && d.pts.length < 4) { this.draft = null; this.vp.requestRender(); this.status(this.shapeHint(), 3000); return; }
+        } else {
+          const a = this.planeScreen(plane, d.pts[0]), b = this.planeScreen(plane, d.pts[1]);
+          if (Math.hypot(a.x - b.x, a.y - b.y) < 6) { this.draft = null; this.vp.requestRender(); this.status(this.shapeHint(), 3000); return; }
+        }
+        this.closeDraft();
+      },
+      cancel: () => { this.draft = null; this.vp.requestRender(); },
+    };
+  }
+
+  undoDraftPoint() {
+    const d = this.draft;
+    if (!d) return;
+    if (d.kind === 'poly' && d.pts.length > 1) d.pts.pop(); else this.draft = null;
+    this.emit('shape');
+    this.vp.requestRender();
+  }
+  cancelDraft() { if (!this.draft) return; this.draft = null; this.emit('shape'); this.vp.requestRender(); }
+
+  /** Close the outline being drawn and start extruding it. */
+  closeDraft() {
+    const d = this.draft;
+    if (!d) return;
+    this.draft = null;
+    this.emit('shape');
+    this.vp.requestRender();
+    const pl = d.plane;
+    let pts = d.pts;
+    if (d.kind === 'free') {
+      // drop jitter: about 1.5 screen pixels
+      const tol = 1.5 / this.planePx(pl, pts[0]);
+      pts = simplify(dedupe(pts, tol * 0.5), tol);
+    } else if (d.kind === 'poly') pts = dedupe(pts, 1e-6);
+    if ((d.kind === 'free' || d.kind === 'poly') && pts.length < 3) { this.status(d.kind === 'poly' ? 'A shape needs at least three corners' : 'Draw a closed loop', 3000); return; }
+    const outlineFor = (detail: number): V2[] => {
+      if (d.kind === 'rect') return rectOutline(pts[0], pts[1], detail);
+      if (d.kind === 'circle') return circleOutline(pts[0], Math.hypot(pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]), detail);
+      return chaikin(pts, detail);
+    };
+    const base = outlineFor(d.kind === 'circle' ? 32 : 0);
+    let lo: V2 = [Infinity, Infinity], hi: V2 = [-Infinity, -Infinity];
+    for (const q of base) { lo = [Math.min(lo[0], q[0]), Math.min(lo[1], q[1])]; hi = [Math.max(hi[0], q[0]), Math.max(hi[1], q[1])]; }
+    const size = Math.max(hi[0] - lo[0], hi[1] - lo[1]);
+    if (!(size > 1e-6) || Math.abs(signedArea2(base)) < size * size * 1e-4) { this.status('That shape has no area: draw a loop', 3000); return; }
+    const c: V2 = d.kind === 'circle' ? pts[0] : [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2];
+    const crosses = (d.kind === 'free' || d.kind === 'poly') && selfIntersects(pts);
+
+    this.record('Draw shape');
+    const host = pl.host && this.scene.objects.includes(pl.host) ? pl.host : null;
+    const o = new SceneObject(this.scene.uniqueName(SHAPE_LABEL[d.kind]), new Mesh());
+    const w = this.planeWorld(pl, c);
+    o.position = [w.x, w.y, w.z];
+    const e = new THREE.Euler().setFromRotationMatrix(new THREE.Matrix4().makeBasis(pl.u, pl.n, pl.v.clone().negate()), 'XYZ');
+    o.rotation = [e.x, e.y, e.z];
+    if (host) o.material = { ...host.material };
+    this.scene.add(o);
+
+    const step = niceStep(size / 20);
+    const depth0 = Math.max(step, Math.round((size * 0.4) / step) * step);
+    const params: ParamDef[] = [
+      { name: 'Depth', value: depth0, min: -1000, max: 1000, step, drag: Math.max(0.0005, size / 250) },
+      { name: 'Taper', value: 1, min: 0, max: 3, step: 0.05, drag: 0.005 },
+    ];
+    const detailIdx = params.length;
+    if (d.kind === 'free' || d.kind === 'poly') params.push({ name: 'Smooth', value: d.kind === 'free' ? 1 : 0, min: 0, max: 4, step: 1, drag: 0.02, int: true });
+    else if (d.kind === 'rect') params.push({ name: 'Round', value: 0, min: 0, max: 1, step: 0.05, drag: 0.004 });
+    else params.push({ name: 'Segments', value: 32, min: 3, max: 128, step: 1, drag: 0.15, int: true });
+    const bothIdx = params.length;
+    params.push({ name: 'Both sides', value: 0, min: 0, max: 1, step: 1, drag: 0, int: true, choices: ['off', 'on'] });
+    const resIdx = host ? params.length : -1;
+    if (host) params.push({ name: 'Result', value: 0, min: 0, max: 2, step: 1, drag: 0, int: true, choices: ['new object', 'union', 'cut'] });
+
+    const eps = Math.max(1e-4, size * 1e-3);
+    const run = (v: number[]) => {
+      const res = resIdx >= 0 ? v[resIdx] : 0;
+      const outline = outlineFor(v[detailIdx]).map((q) => [q[0] - c[0], q[1] - c[1]] as V2);
+      const centered = v[bothIdx] === 1;
+      // cut goes into the surface, union grows out of it; both overlap the surface a little so the boolean is clean
+      const depth = res === 2 ? -Math.abs(v[0]) : res === 1 ? Math.abs(v[0]) : v[0];
+      const offset = centered ? 0 : res === 2 ? eps : res === 1 ? -eps : 0;
+      o.mesh = extrudeOutline(outline, { depth, taper: v[1], centered, offset });
+      o.display = res ? 'wire' : 'solid';
+      this.redraw();
+      this.emit('modal');
+    };
+    run(params.map((q) => q.value));
+    this.modal = {
+      kind: 'param', label: `Extrude ${SHAPE_LABEL[d.kind].toLowerCase()}`, params, run,
+      flush: () => {
+        const res = resIdx >= 0 ? params[resIdx].value : 0;
+        if (!host || !res) { this.status(`${o.name}: ${o.mesh.faces.length} faces`); return; }
+        if (!o.mesh.faces.length || Math.abs(params[0].value) < 1e-9) { this.status('Give the shape some depth to combine it'); return; }
+        const op: BoolOp = res === 2 ? 'difference' : 'union';
+        const t0 = performance.now();
+        host.mesh = csgBoolean(host.mesh, o.mesh, op, { matrix: objMatrix(host).invert().multiply(objMatrix(o)) });
+        host.mesh.changed();
+        this.scene.remove(o.id);
+        this.scene.selected = new Set([host.id]);
+        this.scene.activeId = host.id;
+        this.status(`${BOOL_LABEL[op]} into ${host.name}: ${host.mesh.faces.length} faces · ${Math.round(performance.now() - t0)} ms`, 3500);
+      },
+      onCancel: () => this.revertLast(),
+    };
+    this.emit('modal');
+    this.status(crosses ? 'The outline crosses itself, so the caps may look wrong · drag to set the depth' : 'Drag in the view to set the depth · tap or ✓ to finish', 5000);
+  }
+
+  private drawDraft(ctx: CanvasRenderingContext2D) {
+    const d = this.draft!;
+    const pl = d.plane;
+    let pts: V2[];
+    let closed = true;
+    if (d.kind === 'rect') pts = rectOutline(d.pts[0], d.pts[1]);
+    else if (d.kind === 'circle') pts = circleOutline(d.pts[0], Math.hypot(d.pts[1][0] - d.pts[0][0], d.pts[1][1] - d.pts[0][1]), 48);
+    else { pts = d.cursor ? [...d.pts, d.cursor] : d.pts; closed = d.kind === 'free' || pts.length > 2; }
+    if (!pts.length) return;
+    const sp = pts.map((q) => this.planeScreen(pl, q));
+    ctx.beginPath();
+    sp.forEach((s, i) => (i ? ctx.lineTo(s.x, s.y) : ctx.moveTo(s.x, s.y)));
+    if (closed && sp.length > 2) { ctx.fillStyle = 'rgba(255,225,77,0.14)'; ctx.fill(); }
+    ctx.strokeStyle = '#ffe14d';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    if (closed && sp.length > 2 && d.kind !== 'rect' && d.kind !== 'circle') {
+      // the closing edge
+      ctx.setLineDash([5, 4]);
+      ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.moveTo(sp[sp.length - 1].x, sp[sp.length - 1].y); ctx.lineTo(sp[0].x, sp[0].y); ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    ctx.fillStyle = '#ffe14d';
+    if (d.kind === 'poly') {
+      for (let i = 0; i < d.pts.length; i++) { const s = sp[i]; ctx.fillRect(s.x - 3.5, s.y - 3.5, 7, 7); }
+      if (d.pts.length >= 3) { ctx.lineWidth = 1.5; ctx.beginPath(); ctx.arc(sp[0].x, sp[0].y, 11, 0, Math.PI * 2); ctx.stroke(); }
+    }
+    // dimensions
+    let label = '';
+    const f = (n: number) => (Math.abs(n) >= 100 ? n.toFixed(0) : Math.abs(n) >= 10 ? n.toFixed(1) : n.toFixed(2));
+    if (d.kind === 'rect') label = `${f(Math.abs(d.pts[1][0] - d.pts[0][0]))} × ${f(Math.abs(d.pts[1][1] - d.pts[0][1]))}`;
+    else if (d.kind === 'circle') label = `r ${f(Math.hypot(d.pts[1][0] - d.pts[0][0], d.pts[1][1] - d.pts[0][1]))}`;
+    else if (d.kind === 'poly' && d.cursor && d.pts.length) { const l = d.pts[d.pts.length - 1], len = Math.hypot(d.cursor[0] - l[0], d.cursor[1] - l[1]); if (len > 1e-6) label = f(len); }
+    if (label) {
+      const s = d.kind === 'circle' ? sp[0] : this.planeScreen(pl, d.kind === 'rect' ? d.pts[1] : d.cursor!);
+      ctx.font = '12px ui-monospace, monospace';
+      const w = ctx.measureText(label).width;
+      ctx.fillStyle = 'rgba(0,0,0,0.7)';
+      ctx.fillRect(s.x + 10, s.y + 8, w + 8, 17);
+      ctx.fillStyle = '#ffe14d';
+      ctx.fillText(label, s.x + 14, s.y + 21);
+    }
   }
 
   /* ================================================================ object-mode actions */
@@ -2669,6 +2978,12 @@ export class App {
     if (e.key === 'Control') this.keyInvert = true;
     if (ctrl && k === 'z') { e.preventDefault(); if (e.shiftKey) this.redo(); else this.undo(); return; }
     if (ctrl && k === 'y') { e.preventDefault(); this.redo(); return; }
+    if (this.draft && !this.modal) {
+      if (e.key === 'Escape') { this.cancelDraft(); return; }
+      if (e.key === 'Enter') { this.closeDraft(); return; }
+      if (e.key === 'Backspace') { this.undoDraftPoint(); return; }
+    }
+    if (this.shapeTool && !this.modal && e.key === 'Escape') { this.setShapeTool(false); return; }
     if (this.modal) {
       if (e.key === 'Escape') { this.cancelModal(); return; }
       if (e.key === 'Enter') { this.confirmModal(); return; }
@@ -2763,6 +3078,21 @@ export class App {
 }
 
 const round = (x: number) => Math.round(x * 1000) / 1000;
+/** 1, 2 or 5 × a power of ten, at or below x. */
+function niceStep(x: number) {
+  const p = Math.pow(10, Math.floor(Math.log10(Math.max(x, 1e-6))));
+  const m = x / p;
+  return (m >= 5 ? 5 : m >= 2 ? 2 : 1) * p;
+}
+/** The world axis (with sign) closest to `d`, if their cosine exceeds `minCos`. */
+function snapAxis(d: THREE.Vector3, minCos: number): THREE.Vector3 | null {
+  const a = [Math.abs(d.x), Math.abs(d.y), Math.abs(d.z)];
+  const i = a.indexOf(Math.max(...a));
+  if (a[i] < minCos * d.length()) return null;
+  const r = new THREE.Vector3();
+  r.setComponent(i, Math.sign(d.getComponent(i)));
+  return r;
+}
 
 function pointInPoly(x: number, y: number, poly: number[][]) {
   let inside = false;

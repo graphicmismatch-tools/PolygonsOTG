@@ -180,6 +180,15 @@ const ICONS: Record<string, IconDef> = {
   unpin: { d: 'M9 3h6l-1 6 4 4H6l4-4zM12 13v8M4 4l16 16' },
   liveUnwrap: { d: 'M4 6h7v7H4zM13 11h7v7h-7zM11 9.5c3 0 4.5-1 5-3M16 6.5l1 3-3 .5', fill: 'M13 11h7v7h-7z' },
   stretch: { d: 'M3 12h18M7 8l-4 4 4 4M17 8l4 4-4 4', bold: 'M10 9v6M14 9v6' },
+  // draw shape & extrude: an outline on the ground with an arrow lifting it
+  drawShape: { d: 'M3 18l5-4h10l3 4H3zM12 13V3M9 6l3-3 3 3', fill: 'M3 18l5-4h10l3 4z' },
+  shapeFree: { d: 'M5 15c-2-4 1-9 6-9 4 0 8 2 8 6s-3 7-7 7c-3 0-5-1-7-4z' },
+  shapePoly: { d: 'M4 18L7 5l10 3 3 11z', solid: dot(4, 18, 1.8) + dot(7, 5, 1.8) + dot(17, 8, 1.8) + dot(20, 19, 1.8) },
+  shapeRect: { d: 'M4 6h16v12H4z', solid: dot(4, 6, 1.8) + dot(20, 18, 1.8) },
+  shapeCircle: { d: 'M12 4a8 8 0 1 1 0 16 8 8 0 0 1 0-16z', solid: dot(12, 12, 1.6) },
+  planeGround: { d: 'M2 18l5-7h15l-5 7z', bold: 'M12 9V3' },
+  planeView: { d: 'M5 4h14v16H5z', fill: 'M5 4h14v16H5z' },
+  planeSurface: { d: 'M4 9l8-5 8 5v9l-8 4-8-4z', fill: 'M4 9l8-5 8 5-8 5z' },
 };
 
 export function icon(name: string, size = 22): SVGSVGElement {

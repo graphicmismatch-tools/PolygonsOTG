@@ -572,9 +572,9 @@ export class Viewport {
   }
 
   /** Raycast visible display meshes; returns closest hit. */
-  pickObject(scene: Scene, x: number, y: number): { obj: SceneObject; point: THREE.Vector3; distance: number } | null {
+  pickObject(scene: Scene, x: number, y: number): { obj: SceneObject; point: THREE.Vector3; distance: number; normal?: THREE.Vector3 } | null {
     const rc = this.ray(x, y);
-    let best: { obj: SceneObject; point: THREE.Vector3; distance: number } | null = null;
+    let best: { obj: SceneObject; point: THREE.Vector3; distance: number; normal?: THREE.Vector3 } | null = null;
     let wireBest: { obj: SceneObject; point: THREE.Vector3; distance: number } | null = null;
     for (const o of scene.objects) {
       if (!o.visible) continue;
@@ -594,7 +594,11 @@ export class Viewport {
       const hits = rc.intersectObject(v.display, false);
       // wire-displayed objects (cutters) only win where no solid surface is hit
       if (hits.length && o.display === 'wire') { if (!wireBest || hits[0].distance < wireBest.distance) wireBest = { obj: o, point: hits[0].point, distance: hits[0].distance }; }
-      else if (hits.length && (!best || hits[0].distance < best.distance)) best = { obj: o, point: hits[0].point, distance: hits[0].distance };
+      else if (hits.length && (!best || hits[0].distance < best.distance)) {
+        const fn = hits[0].face?.normal;
+        const normal = fn ? fn.clone().applyMatrix3(new THREE.Matrix3().getNormalMatrix(v.display.matrixWorld)).normalize() : undefined;
+        best = { obj: o, point: hits[0].point, distance: hits[0].distance, normal };
+      }
       // wire-only / point-only objects: pick by projected vertices
       if (!o.mesh.faces.length) {
         const mw = v.group.matrixWorld;
