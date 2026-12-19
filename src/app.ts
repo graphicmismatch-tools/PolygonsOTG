@@ -13,7 +13,8 @@ import * as uvOps from './core/uv';
 import { createPrimitive, PrimitiveType, PRIMITIVES } from './core/primitives';
 import { evaluate, newModifier, ModifierType } from './core/modifiers';
 import { V2, V3 } from './core/vec';
-import { ShapeKind, SHAPE_LABEL, simplify, chaikin, dedupe, rectOutline, circleOutline, extrudeOutline, signedArea2, selfIntersects } from './core/shape';
+import { ShapeKind, SHAPE_LABEL, chaikin, dedupe, rectOutline, circleOutline, extrudeOutline, signedArea2, selfIntersects } from './core/shape';
+import { SketchStroke, sketchRegions, extrudeRegions, strokeBounds, Region } from './core/sketch';
 import { Viewport, AppMode, v3 } from './render/viewport';
 import { Gizmo, GizmoKind, GizmoHandle, segDist } from './render/overlay';
 import { Gestures, PInfo, ToolHandler } from './input';
@@ -33,8 +34,10 @@ export type ShapePlane = 'ground' | 'view' | 'surface';
 export const SHAPE_PLANE_LABEL: Record<ShapePlane, string> = { ground: 'Ground', view: 'View', surface: 'Surface' };
 
 interface DrawPlane { o: THREE.Vector3; u: THREE.Vector3; v: THREE.Vector3; n: THREE.Vector3; host: SceneObject | null }
-/** A shape being drawn: free = samples, poly = corners, rect = two corners, circle = centre + rim point (plane coords). */
+/** A shape being drawn: poly = corners, rect = two corners, circle = centre + rim point (plane coords). */
 interface ShapeDraft { plane: DrawPlane; kind: ShapeKind; pts: V2[]; cursor: V2 | null }
+/** Grease-pencil style sketch: any number of strokes on one plane, extruded together. */
+export interface Sketch { plane: DrawPlane; strokes: SketchStroke[] }
 
 export interface Settings {
   mirrorX: boolean;
@@ -75,8 +78,13 @@ export class App {
   tool: EditTool = 'select';
   /** Object mode: drags draw a 2D outline that is then extruded. */
   shapeTool = false;
-  shapeOpts: { kind: ShapeKind; plane: ShapePlane } = { kind: 'free', plane: 'ground' };
+  shapeOpts: { kind: ShapeKind; plane: ShapePlane } = { kind: 'pencil', plane: 'ground' };
   draft: ShapeDraft | null = null;
+  /** The pencil sketch (kept while the tool is off, until extruded or cleared). */
+  sketch: Sketch | null = null;
+  /** Pencil: line width in screen pixels, eraser, pen pressure → width. */
+  pencil = { width: 8, erase: false, pressure: true };
+  private sketchCanvas: HTMLCanvasElement | null = null;
   brush: BrushSettings = defaultBrush();
   wbrush: WeightBrush = defaultWeightBrush();
   /** Vertex group (bone name) painted in weight mode. */
@@ -256,6 +264,7 @@ export class App {
     this.scene.selected.clear();
     this.scene.activeId = null;
     this.scene.images.clear();
+    this.sketch = null;
     this.mode = 'object';
     if (withCube) this.scene.add(new SceneObject('Cube', createPrimitive('cube')));
     this.history.clear();
@@ -267,6 +276,7 @@ export class App {
   loadProject(json: any, layerData: (id: string) => Uint8ClampedArray | null | undefined = () => null) {
     if (json?.format !== 'polygons-otg') throw new Error('Not a Polygons OTG project');
     this.cancelModal();
+    this.sketch = null;
     this.scene.load(json, layerData);
     this.mode = 'object';
     this.history.clear();
@@ -282,6 +292,7 @@ export class App {
   undo() {
     if (this.modal) { this.cancelModal(); return; }
     if (this.draft) { this.undoDraftPoint(); return; }
+    if (this.sketch && this.shapeTool && this.mode === 'object') { this.undoStroke(); return; }
     const s = this.history.undo();
     if (s) { this.afterRestore(); this.status(`Undo ${s.label}`); }
   }
@@ -1142,6 +1153,7 @@ export class App {
       ctx.fillStyle = '#ffe14d';
       for (const h of k.hits) ctx.fillRect(h.x - 3.5, h.y - 3.5, 7, 7);
     }
+    if (this.sketch && this.mode === 'object' && this.shapeTool) this.drawSketch(ctx);
     if (this.draft) this.drawDraft(ctx);
     // proportional editing radius
     if (this.modal?.kind === 'transform' && this.modal.session.target.kind === 'verts' && this.modal.session.target.prop) {
@@ -1239,11 +1251,12 @@ export class App {
     this.draft = null;
     this.emit('mode');
     this.redraw();
+    if (this.sketch) { this.status('The current sketch keeps its plane: extrude or clear it to sketch on the new one', 4000); return; }
     this.status(pl === 'ground' ? 'Draw on the ground (Y = 0)' : pl === 'view' ? 'Draw facing the camera, through the view centre' : 'Draw on the face you start on: then cut into it or add to it', 4000);
   }
   shapeHint() {
     const k = this.shapeOpts.kind;
-    return k === 'free' ? 'Draw a closed loop with one finger' : k === 'poly' ? 'Tap the corners; tap the first one (or ✓) to close' : k === 'rect' ? 'Drag from corner to corner' : 'Drag from the centre outwards';
+    return k === 'pencil' ? (this.pencil.erase ? 'Eraser: rub out parts of the sketch' : 'Sketch with one finger or a pen: lines become strips, closed loops fill · ✓ extrudes the sketch') : k === 'poly' ? 'Tap the corners; tap the first one (or ✓) to close' : k === 'rect' ? 'Drag from corner to corner' : 'Drag from the centre outwards';
   }
 
   /** Drawing plane under a screen point for the current plane setting. */
@@ -1298,6 +1311,7 @@ export class App {
     const none: ToolHandler = { move() {}, end() {}, cancel() {} };
     const kind = this.shapeOpts.kind;
     if (this.draft && this.draft.kind !== kind) this.draft = null;
+    if (kind === 'pencil') return this.strokeHandler(x, y, p);
     if (kind === 'poly') {
       const d = this.draft ?? { plane: this.makePlane(x, y), kind, pts: [], cursor: null };
       const q0 = this.toPlane(d.plane, x, y);
@@ -1325,32 +1339,19 @@ export class App {
       };
     }
     const plane = this.makePlane(x, y);
-    const q0 = this.toPlane(plane, x, y, kind !== 'free');
+    const q0 = this.toPlane(plane, x, y);
     if (!q0) { this.status('Can’t draw there: turn the view or pick another plane', 3000); return none; }
     const d: ShapeDraft = { plane, kind, pts: [q0, q0], cursor: null };
     this.draft = d;
-    let last = { x, y };
     return {
       move: (mx, my) => {
-        if (kind === 'free') {
-          if (Math.hypot(mx - last.x, my - last.y) < 3) return;
-          const q = this.toPlane(plane, mx, my, false);
-          if (!q) return;
-          last = { x: mx, y: my };
-          d.pts.push(q);
-        } else {
-          const q = this.toPlane(plane, mx, my);
-          if (q) d.pts[1] = q;
-        }
+        const q = this.toPlane(plane, mx, my);
+        if (q) d.pts[1] = q;
         this.vp.requestRender();
       },
-      end: (ex, ey) => {
-        if (kind === 'free') {
-          if (Math.hypot(ex - x, ey - y) < 4 && d.pts.length < 4) { this.draft = null; this.vp.requestRender(); this.status(this.shapeHint(), 3000); return; }
-        } else {
-          const a = this.planeScreen(plane, d.pts[0]), b = this.planeScreen(plane, d.pts[1]);
-          if (Math.hypot(a.x - b.x, a.y - b.y) < 6) { this.draft = null; this.vp.requestRender(); this.status(this.shapeHint(), 3000); return; }
-        }
+      end: () => {
+        const a = this.planeScreen(plane, d.pts[0]), b = this.planeScreen(plane, d.pts[1]);
+        if (Math.hypot(a.x - b.x, a.y - b.y) < 6) { this.draft = null; this.vp.requestRender(); this.status(this.shapeHint(), 3000); return; }
         this.closeDraft();
       },
       cancel: () => { this.draft = null; this.vp.requestRender(); },
@@ -1375,12 +1376,8 @@ export class App {
     this.vp.requestRender();
     const pl = d.plane;
     let pts = d.pts;
-    if (d.kind === 'free') {
-      // drop jitter: about 1.5 screen pixels
-      const tol = 1.5 / this.planePx(pl, pts[0]);
-      pts = simplify(dedupe(pts, tol * 0.5), tol);
-    } else if (d.kind === 'poly') pts = dedupe(pts, 1e-6);
-    if ((d.kind === 'free' || d.kind === 'poly') && pts.length < 3) { this.status(d.kind === 'poly' ? 'A shape needs at least three corners' : 'Draw a closed loop', 3000); return; }
+    if (d.kind === 'poly') pts = dedupe(pts, 1e-6);
+    if (d.kind === 'poly' && pts.length < 3) { this.status('A shape needs at least three corners', 3000); return; }
     const outlineFor = (detail: number): V2[] => {
       if (d.kind === 'rect') return rectOutline(pts[0], pts[1], detail);
       if (d.kind === 'circle') return circleOutline(pts[0], Math.hypot(pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]), detail);
@@ -1390,13 +1387,30 @@ export class App {
     let lo: V2 = [Infinity, Infinity], hi: V2 = [-Infinity, -Infinity];
     for (const q of base) { lo = [Math.min(lo[0], q[0]), Math.min(lo[1], q[1])]; hi = [Math.max(hi[0], q[0]), Math.max(hi[1], q[1])]; }
     const size = Math.max(hi[0] - lo[0], hi[1] - lo[1]);
-    if (!(size > 1e-6) || Math.abs(signedArea2(base)) < size * size * 1e-4) { this.status('That shape has no area: draw a loop', 3000); return; }
+    if (!(size > 1e-6) || Math.abs(signedArea2(base)) < size * size * 1e-4) { this.status('That shape has no area', 3000); return; }
     const c: V2 = d.kind === 'circle' ? pts[0] : [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2];
-    const crosses = (d.kind === 'free' || d.kind === 'poly') && selfIntersects(pts);
+    const crosses = d.kind === 'poly' && selfIntersects(pts);
+    const extra: ParamDef[] = [{ name: 'Taper', value: 1, min: 0, max: 3, step: 0.05, drag: 0.005 }];
+    if (d.kind === 'poly') extra.push({ name: 'Smooth', value: 0, min: 0, max: 4, step: 1, drag: 0.02, int: true });
+    else if (d.kind === 'rect') extra.push({ name: 'Round', value: 0, min: 0, max: 1, step: 0.05, drag: 0.004 });
+    else extra.push({ name: 'Segments', value: 32, min: 3, max: 128, step: 1, drag: 0.15, int: true });
+    this.startExtrude(pl, SHAPE_LABEL[d.kind], c, size, size * 0.4, extra, (v, o) => {
+      const outline = outlineFor(v[2]).map((q) => [q[0] - c[0], q[1] - c[1]] as V2);
+      return extrudeOutline(outline, { depth: o.depth, taper: v[1], centered: o.centered, offset: o.offset });
+    }, { warn: crosses ? 'The outline crosses itself, so the caps may look wrong' : '' });
+  }
 
+  /**
+   * Add an object on the drawing plane and start the extrude modal. `extra`
+   * params sit between Depth and Both sides; `build` gets every value (Depth at
+   * 0, the extras from 1) plus the signed depth / offset to use.
+   */
+  private startExtrude(pl: DrawPlane, name: string, c: V2, size: number, depthGuess: number, extra: ParamDef[],
+    build: (v: number[], o: { depth: number; offset: number; centered: boolean }) => Mesh,
+    opts: { warn?: string; onCancel?: () => void } = {}) {
     this.record('Draw shape');
     const host = pl.host && this.scene.objects.includes(pl.host) ? pl.host : null;
-    const o = new SceneObject(this.scene.uniqueName(SHAPE_LABEL[d.kind]), new Mesh());
+    const o = new SceneObject(this.scene.uniqueName(name), new Mesh());
     const w = this.planeWorld(pl, c);
     o.position = [w.x, w.y, w.z];
     const e = new THREE.Euler().setFromRotationMatrix(new THREE.Matrix4().makeBasis(pl.u, pl.n, pl.v.clone().negate()), 'XYZ');
@@ -1405,15 +1419,8 @@ export class App {
     this.scene.add(o);
 
     const step = niceStep(size / 20);
-    const depth0 = Math.max(step, Math.round((size * 0.4) / step) * step);
-    const params: ParamDef[] = [
-      { name: 'Depth', value: depth0, min: -1000, max: 1000, step, drag: Math.max(0.0005, size / 250) },
-      { name: 'Taper', value: 1, min: 0, max: 3, step: 0.05, drag: 0.005 },
-    ];
-    const detailIdx = params.length;
-    if (d.kind === 'free' || d.kind === 'poly') params.push({ name: 'Smooth', value: d.kind === 'free' ? 1 : 0, min: 0, max: 4, step: 1, drag: 0.02, int: true });
-    else if (d.kind === 'rect') params.push({ name: 'Round', value: 0, min: 0, max: 1, step: 0.05, drag: 0.004 });
-    else params.push({ name: 'Segments', value: 32, min: 3, max: 128, step: 1, drag: 0.15, int: true });
+    const depth0 = Math.max(step, Math.round(depthGuess / step) * step);
+    const params: ParamDef[] = [{ name: 'Depth', value: depth0, min: -1000, max: 1000, step, drag: Math.max(0.0005, size / 250) }, ...extra];
     const bothIdx = params.length;
     params.push({ name: 'Both sides', value: 0, min: 0, max: 1, step: 1, drag: 0, int: true, choices: ['off', 'on'] });
     const resIdx = host ? params.length : -1;
@@ -1422,19 +1429,18 @@ export class App {
     const eps = Math.max(1e-4, size * 1e-3);
     const run = (v: number[]) => {
       const res = resIdx >= 0 ? v[resIdx] : 0;
-      const outline = outlineFor(v[detailIdx]).map((q) => [q[0] - c[0], q[1] - c[1]] as V2);
       const centered = v[bothIdx] === 1;
       // cut goes into the surface, union grows out of it; both overlap the surface a little so the boolean is clean
       const depth = res === 2 ? -Math.abs(v[0]) : res === 1 ? Math.abs(v[0]) : v[0];
       const offset = centered ? 0 : res === 2 ? eps : res === 1 ? -eps : 0;
-      o.mesh = extrudeOutline(outline, { depth, taper: v[1], centered, offset });
+      o.mesh = build(v, { depth, offset, centered });
       o.display = res ? 'wire' : 'solid';
       this.redraw();
       this.emit('modal');
     };
     run(params.map((q) => q.value));
     this.modal = {
-      kind: 'param', label: `Extrude ${SHAPE_LABEL[d.kind].toLowerCase()}`, params, run,
+      kind: 'param', label: `Extrude ${name.toLowerCase()}`, params, run,
       flush: () => {
         const res = resIdx >= 0 ? params[resIdx].value : 0;
         if (!host || !res) { this.status(`${o.name}: ${o.mesh.faces.length} faces`); return; }
@@ -1448,10 +1454,173 @@ export class App {
         this.scene.activeId = host.id;
         this.status(`${BOOL_LABEL[op]} into ${host.name}: ${host.mesh.faces.length} faces · ${Math.round(performance.now() - t0)} ms`, 3500);
       },
-      onCancel: () => this.revertLast(),
+      onCancel: () => { this.revertLast(); opts.onCancel?.(); },
     };
     this.emit('modal');
-    this.status(crosses ? 'The outline crosses itself, so the caps may look wrong · drag to set the depth' : 'Drag in the view to set the depth · tap or ✓ to finish', 5000);
+    this.status(`${opts.warn ? opts.warn + ' · ' : ''}Drag in the view to set the depth · tap or ✓ to finish`, 5000);
+  }
+
+  /* ---------------------------------------------------------------- pencil sketch */
+  private strokeHandler(x: number, y: number, p: PInfo): ToolHandler {
+    const none: ToolHandler = { move() {}, end() {}, cancel() {} };
+    const fresh = !this.sketch;
+    const sk = this.sketch ?? { plane: this.makePlane(x, y), strokes: [] };
+    const pl = sk.plane;
+    const q0 = this.toPlane(pl, x, y, false);
+    if (!q0) { if (!fresh) this.status('That point is off the sketch plane: turn the view back', 2500); else this.status('Can’t draw there: turn the view or pick another plane', 3000); return none; }
+    this.sketch = sk;
+    const er = this.pencil.erase;
+    const px = Math.max(1, er ? Math.max(this.pencil.width * 2, 24) : this.pencil.width);
+    const unit = 1 / this.planePx(pl, q0);
+    const rad = (pi: PInfo) => {
+      const pr = pi.type === 'pen' && this.pencil.pressure && !er && pi.pressure > 0 ? 0.15 + 0.85 * pi.pressure : 1;
+      return (px / 2) * unit * pr;
+    };
+    const st: SketchStroke = { pts: [q0], r: [rad(p)], closed: false, erase: er };
+    sk.strokes.push(st);
+    this.vp.requestRender();
+    let last = { x, y };
+    let travel = 0;
+    const drop = () => {
+      const i = sk.strokes.indexOf(st);
+      if (i >= 0) sk.strokes.splice(i, 1);
+      if (!sk.strokes.length) this.sketch = null;
+    };
+    return {
+      move: (mx, my, mp) => {
+        const dpx = Math.hypot(mx - last.x, my - last.y);
+        if (dpx < 2) return;
+        const raw = this.toPlane(pl, mx, my, false);
+        if (!raw) return;
+        // light stabiliser: follow the finger with a little lag to smooth jitter
+        const prev = st.pts[st.pts.length - 1];
+        const k = st.pts.length < 3 ? 1 : 0.7;
+        st.pts.push([prev[0] + (raw[0] - prev[0]) * k, prev[1] + (raw[1] - prev[1]) * k]);
+        st.r.push(rad(mp));
+        travel += dpx;
+        last = { x: mx, y: my };
+        this.vp.requestRender();
+      },
+      end: (ex, ey) => {
+        const q = this.toPlane(pl, ex, ey, false);
+        if (q && st.pts.length > 1) { st.pts.push(q); st.r.push(st.r[st.r.length - 1]); }
+        if (!er && st.pts.length >= 8) {
+          // an end that comes back near the start closes the loop: it gets filled
+          const a = this.planeScreen(pl, st.pts[0]), b = this.planeScreen(pl, st.pts[st.pts.length - 1]);
+          const gap = Math.max(22, px * 2);
+          if (Math.hypot(a.x - b.x, a.y - b.y) < gap && travel > gap * 4) st.closed = true;
+        }
+        this.emit('shape');
+        this.vp.requestRender();
+        if (fresh) this.status('Keep sketching · lines become strips, closed loops fill · ✓ extrudes the sketch', 4000);
+      },
+      cancel: () => { drop(); this.emit('shape'); this.vp.requestRender(); },
+    };
+  }
+
+  setPencil(opts: Partial<App['pencil']>) {
+    Object.assign(this.pencil, opts);
+    this.emit('shape');
+    if (opts.erase !== undefined) this.status(this.shapeHint(), 3000);
+  }
+  undoStroke() {
+    const sk = this.sketch;
+    if (!sk) return;
+    sk.strokes.pop();
+    if (!sk.strokes.some((s) => !s.erase)) this.sketch = null;
+    this.emit('shape');
+    this.vp.requestRender();
+  }
+  clearSketch() { if (!this.sketch) return; this.sketch = null; this.emit('shape'); this.vp.requestRender(); this.status('Sketch cleared'); }
+
+  /** Turn the pencil sketch into a solid (strokes become strips, closed loops fill). */
+  extrudeSketch() {
+    const sk = this.sketch;
+    if (!sk) { this.status('Sketch something first'); return; }
+    this.confirmModal();
+    const strokes = sk.strokes;
+    const t0 = performance.now();
+    const cache = new Map<string, Region[]>();
+    const regionsFor = (ws: number, smooth: number) => {
+      const k = `${ws}|${smooth}`;
+      let r = cache.get(k);
+      if (!r) { r = sketchRegions(strokes, { widthScale: ws, smooth }); cache.set(k, r); if (cache.size > 12) cache.delete(cache.keys().next().value!); }
+      return r;
+    };
+    const first = regionsFor(1, 1);
+    if (!first.length) { this.status('Nothing to extrude: the sketch is empty or fully erased', 3000); return; }
+    const b = strokeBounds(strokes)!;
+    const c: V2 = [(b.lo[0] + b.hi[0]) / 2, (b.lo[1] + b.hi[1]) / 2];
+    const size = Math.max(b.hi[0] - b.lo[0], b.hi[1] - b.lo[1]);
+    let maxR = 0;
+    for (const s of strokes) if (!s.erase) for (const r of s.r) maxR = Math.max(maxR, r);
+    this.sketch = null;
+    this.emit('shape');
+    const extra: ParamDef[] = [
+      { name: 'Thickness', value: 1, min: 0.1, max: 8, step: 0.1, drag: 0.01 },
+      { name: 'Smooth', value: 1, min: 0, max: 4, step: 1, drag: 0.02, int: true },
+    ];
+    // strips read best about as tall as they are wide; filled shapes a bit taller
+    const guess = strokes.some((s) => s.closed && !s.erase) ? size * 0.2 : Math.max(maxR * 4, size * 0.08);
+    this.startExtrude(sk.plane, 'Sketch', c, size, guess, extra, (v, o) => {
+      const regs = regionsFor(Math.round(v[1] * 100) / 100, v[2]).map((r) => ({
+        outer: r.outer.map((q) => [q[0] - c[0], q[1] - c[1]] as V2),
+        holes: r.holes.map((hl) => hl.map((q) => [q[0] - c[0], q[1] - c[1]] as V2)),
+      }));
+      return extrudeRegions(regs, { depth: o.depth, centered: o.centered, offset: o.offset });
+    }, {
+      warn: `${first.length} piece${first.length > 1 ? 's' : ''} · ${Math.round(performance.now() - t0)} ms`,
+      // cancelling brings the sketch back
+      onCancel: () => { this.sketch = sk; this.emit('shape'); this.vp.requestRender(); },
+    });
+  }
+
+  private drawSketch(ctx: CanvasRenderingContext2D) {
+    const sk = this.sketch!;
+    const pl = sk.plane;
+    const W = this.overlayCanvas.width, H = this.overlayCanvas.height;
+    const cv = this.sketchCanvas ?? (this.sketchCanvas = document.createElement('canvas'));
+    if (cv.width !== W || cv.height !== H) { cv.width = W; cv.height = H; }
+    const c = cv.getContext('2d')!;
+    const dpr = this.vp.dpr;
+    c.setTransform(1, 0, 0, 1, 0, 0);
+    c.clearRect(0, 0, W, H);
+    c.setTransform(dpr, 0, 0, dpr, 0, 0);
+    c.lineCap = 'round';
+    c.lineJoin = 'round';
+    for (const s of sk.strokes) {
+      c.globalCompositeOperation = s.erase ? 'destination-out' : 'source-over';
+      c.strokeStyle = c.fillStyle = s.erase ? '#000' : '#ffe14d';
+      const sp = s.pts.map((q) => this.planeScreen(pl, q));
+      if (sp.some((q) => q.behind)) continue;
+      const k = this.planePx(pl, s.pts[0]);
+      if (s.closed && sp.length > 2) {
+        c.beginPath();
+        sp.forEach((q, i) => (i ? c.lineTo(q.x, q.y) : c.moveTo(q.x, q.y)));
+        c.closePath();
+        c.fill();
+      }
+      if (sp.length === 1) { c.beginPath(); c.arc(sp[0].x, sp[0].y, Math.max(0.5, s.r[0] * k), 0, Math.PI * 2); c.fill(); continue; }
+      const uniform = s.r.every((r) => Math.abs(r - s.r[0]) < s.r[0] * 0.02);
+      if (uniform) {
+        c.lineWidth = Math.max(1, 2 * s.r[0] * k);
+        c.beginPath();
+        sp.forEach((q, i) => (i ? c.lineTo(q.x, q.y) : c.moveTo(q.x, q.y)));
+        if (s.closed) c.closePath();
+        c.stroke();
+      } else {
+        for (let i = 0; i + 1 < sp.length; i++) {
+          c.lineWidth = Math.max(1, (s.r[i] + s.r[i + 1]) * k);
+          c.beginPath(); c.moveTo(sp[i].x, sp[i].y); c.lineTo(sp[i + 1].x, sp[i + 1].y); c.stroke();
+        }
+      }
+    }
+    c.globalCompositeOperation = 'source-over';
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalAlpha = 0.92;
+    ctx.drawImage(cv, 0, 0);
+    ctx.restore();
   }
 
   private drawDraft(ctx: CanvasRenderingContext2D) {
@@ -1461,7 +1630,7 @@ export class App {
     let closed = true;
     if (d.kind === 'rect') pts = rectOutline(d.pts[0], d.pts[1]);
     else if (d.kind === 'circle') pts = circleOutline(d.pts[0], Math.hypot(d.pts[1][0] - d.pts[0][0], d.pts[1][1] - d.pts[0][1]), 48);
-    else { pts = d.cursor ? [...d.pts, d.cursor] : d.pts; closed = d.kind === 'free' || pts.length > 2; }
+    else { pts = d.cursor ? [...d.pts, d.cursor] : d.pts; closed = pts.length > 2; }
     if (!pts.length) return;
     const sp = pts.map((q) => this.planeScreen(pl, q));
     ctx.beginPath();
@@ -2982,6 +3151,10 @@ export class App {
       if (e.key === 'Escape') { this.cancelDraft(); return; }
       if (e.key === 'Enter') { this.closeDraft(); return; }
       if (e.key === 'Backspace') { this.undoDraftPoint(); return; }
+    }
+    if (this.sketch && this.shapeTool && this.mode === 'object' && !this.modal && !this.draft) {
+      if (e.key === 'Enter') { this.extrudeSketch(); return; }
+      if (e.key === 'Backspace') { this.undoStroke(); return; }
     }
     if (this.shapeTool && !this.modal && e.key === 'Escape') { this.setShapeTool(false); return; }
     if (this.modal) {

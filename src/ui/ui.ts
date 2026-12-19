@@ -818,9 +818,29 @@ export class UI {
       return;
     }
     if (app.mode === 'object' && app.shapeTool) {
-      const kinds: [ShapeKind, string][] = [['free', 'shapeFree'], ['poly', 'shapePoly'], ['rect', 'shapeRect'], ['circle', 'shapeCircle']];
-      for (const [k, ic] of kinds) items.push(chip(ic, app.shapeOpts.kind === k, () => app.setShapeKind(k), `${SHAPE_LABEL[k]} shape`));
+      const kinds: [ShapeKind, string, string][] = [['pencil', 'pPencil', 'Pencil: sketch freely, then extrude'], ['poly', 'shapePoly', 'Polygon shape'], ['rect', 'shapeRect', 'Rectangle shape'], ['circle', 'shapeCircle', 'Circle shape']];
+      for (const [k, ic, t] of kinds) items.push(chip(ic, app.shapeOpts.kind === k, () => app.setShapeKind(k), t));
       items.push(sep());
+      if (app.shapeOpts.kind === 'pencil') {
+        const pc = app.pencil;
+        items.push(
+          chip('brushDraw', !pc.erase, () => app.setPencil({ erase: false }), 'Draw strokes'),
+          chip('pEraser', pc.erase, () => app.setPencil({ erase: !pc.erase }), 'Eraser'),
+        );
+        const wBtn: HTMLButtonElement = h('button', { class: 'chip', tip: `Line width: ${pc.width} px`, onclick: () => showMenu(wBtn, [2, 4, 8, 14, 24, 40].map((w) => ({ label: `${w} px`, checked: pc.width === w, action: () => app.setPencil({ width: w }) })).concat([
+          { separator: true, label: '' } as any,
+          { label: 'Pen pressure changes width', checked: pc.pressure, action: () => app.setPencil({ pressure: !pc.pressure }) },
+        ]), 'Line width') }, icon('radius', 20));
+        items.push(wBtn);
+        const sk = app.sketch;
+        if (sk) {
+          items.push(sep(),
+            chip('undo', false, () => app.undoStroke(), 'Undo the last stroke'),
+            chip('trash', false, () => app.clearSketch(), 'Clear the sketch'),
+            h('button', { class: 'chip on', tip: 'Extrude the sketch into a solid (Enter)', onclick: () => app.extrudeSketch() }, icon('check', 20)));
+        }
+        items.push(sep());
+      }
       const planes: [ShapePlane, string, string][] = [['ground', 'planeGround', 'on the ground'], ['view', 'planeView', 'facing the view'], ['surface', 'planeSurface', 'on an object’s face']];
       for (const [pl, ic, t] of planes) items.push(chip(ic, app.shapeOpts.plane === pl, () => app.setShapePlane(pl), `Draw ${t} (${SHAPE_PLANE_LABEL[pl]})`));
       items.push(sep(), chip('snap', app.settings.snap.enabled, () => { app.settings.snap.enabled = !app.settings.snap.enabled; this.renderEditBar(); }, `Snap corners to the grid (${app.settings.snap.move})`));
@@ -1092,6 +1112,7 @@ export class UI {
     if (app.mode === 'sculpt') return pen ? 'Pen sculpts (pressure) · fingers navigate' : 'Drag on mesh to sculpt · drag off mesh to orbit · 2 fingers pan/zoom';
     if (app.mode === 'object' && app.shapeTool) {
       const k = app.shapeOpts.kind, d = app.draft;
+      if (k === 'pencil') return `Pencil on ${app.sketch ? 'the sketch plane' : SHAPE_PLANE_LABEL[app.shapeOpts.plane].toLowerCase()}: ${app.shapeHint()} · 2 fingers pan/zoom · orbit with the nav buttons`;
       const what = k === 'poly' && d?.pts.length ? (d.pts.length >= 3 ? 'Tap the next corner · tap the first corner, ✓ or Enter to close' : 'Tap the next corner') : app.shapeHint();
       return `${SHAPE_LABEL[k]} on ${SHAPE_PLANE_LABEL[app.shapeOpts.plane].toLowerCase()}: ${what} · then drag to set the depth · 2 fingers pan/zoom · orbit with the nav buttons`;
     }
@@ -1615,7 +1636,8 @@ export class UI {
       ['Paint: layers', 'Layers button on the rail: blend modes, opacity, alpha lock, merge, reorder'],
       ['Paint keys', 'B brush · P pencil · E eraser · G fill · I picker · S smudge · L line · U rect · O ellipse · D gradient · M select · V move · X swap colours · [ ] size · Esc deselect'],
       ['Modifiers', 'Mirror, Subdivision, Array, Solidify, Simple deform, Smooth, Wave, Boolean, Remesh, Decimate; ↑ reorders'],
-      ['Draw shape & extrude', 'Object rail → Draw shape (outline with an arrow): pick Freehand, Polygon, Rectangle or Circle and draw on the Ground, facing the View, or on an object’s Surface · then drag to set the depth; Taper, Smooth / Round / Segments and Both sides are in the bar · on a surface, Result = cut makes a hole or pocket, union grows a boss · Snap chip snaps corners to the grid · 2 fingers pan/zoom while drawing'],
+      ['Pencil sketch → 3D', 'Object rail → Draw shape (outline with an arrow) → Pencil: sketch any number of strokes like a grease pencil (pen pressure sets the width, closed loops fill, the eraser cuts) · orbit to see the sketch on its plane · ✓ extrudes it: set Depth, Thickness (line width), Smooth and Both sides · undo removes the last stroke'],
+      ['Draw shape & extrude', 'Polygon (tap the corners), Rectangle or Circle on the Ground, facing the View, or on an object’s Surface · then drag to set the depth; Taper, Smooth / Round / Segments and Both sides are in the bar · on a surface, Result = cut makes a hole or pocket, union grows a boss · Snap chip snaps corners to the grid · 2 fingers pan/zoom while drawing'],
       ['Booleans (CAD)', 'Select the cutter(s), then the object to cut last · Boolean menu (two squares) → Difference / Union / Intersect, or Live boolean to keep it editable (cutters turn into wireframes you can still move)'],
       ['Slice / parts', 'Slice button cuts along X/Y/Z at any position, keeps either half or both, caps the cut · Separate parts splits pieces into objects · Measure shows size, area and volume'],
       ['Edit-mode boolean', 'Mesh tools → Boolean with selection: the selected faces cut (or merge with) the rest of the mesh'],

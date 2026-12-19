@@ -8,9 +8,9 @@
 import { Mesh } from './mesh';
 import { V2, V3 } from './vec';
 
-export type ShapeKind = 'free' | 'poly' | 'rect' | 'circle';
+export type ShapeKind = 'pencil' | 'poly' | 'rect' | 'circle';
 
-export const SHAPE_LABEL: Record<ShapeKind, string> = { free: 'Freehand', poly: 'Polygon', rect: 'Rectangle', circle: 'Circle' };
+export const SHAPE_LABEL: Record<ShapeKind, string> = { pencil: 'Pencil', poly: 'Polygon', rect: 'Rectangle', circle: 'Circle' };
 
 /** Twice the signed area (positive = counter-clockwise). */
 export function signedArea2(p: V2[]): number {
