@@ -1,0 +1,121 @@
+name: Release
+
+# Push a tag like v2.0.0 to build the Android app (com.graphicmismatch.polygonsotg)
+# and publish a GitHub release with the APK, the Play Store bundle and the web build.
+#
+# Optional signing secrets (Settings → Secrets and variables → Actions):
+#   ANDROID_KEYSTORE_BASE64   base64 of the release .jks / .keystore file
+#   ANDROID_KEYSTORE_PASSWORD keystore password
+#   ANDROID_KEY_ALIAS         key alias
+#   ANDROID_KEY_PASSWORD      key password (defaults to the keystore password)
+# Without them the release is signed with a throwaway debug key: it installs,
+# but can't be uploaded to Google Play or updated by a properly signed build.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to build and release (e.g. v2.0.0)'
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Version from tag
+        id: ver
+        run: |
+          v="${TAG#v}"
+          if ! [[ "$v" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Tag '$TAG' is not vMAJOR.MINOR.PATCH"; exit 1
+          fi
+          code=$(( BASH_REMATCH[1] * 10000 + BASH_REMATCH[2] * 100 + BASH_REMATCH[3] ))
+          echo "name=$v" >> "$GITHUB_OUTPUT"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          if [[ -n "${BASH_REMATCH[4]}" ]]; then echo "pre=true" >> "$GITHUB_OUTPUT"; else echo "pre=false" >> "$GITHUB_OUTPUT"; fi
+          echo "versionName $v, versionCode $code"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - run: npx cap sync android
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Release keystore
+        id: sign
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [[ -n "$KEYSTORE_B64" ]]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::No ANDROID_KEYSTORE_BASE64 secret: the release is signed with a debug key."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build APK and app bundle
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease bundleRelease --no-daemon \
+            -PversionName=${{ steps.ver.outputs.name }} -PversionCode=${{ steps.ver.outputs.code }}
+
+      - name: Collect files
+        run: |
+          mkdir -p out
+          cp android/app/build/outputs/apk/release/app-release.apk "out/PolygonsOTG-$TAG.apk"
+          cp android/app/build/outputs/bundle/release/app-release.aab "out/PolygonsOTG-$TAG.aab"
+          (cd dist && zip -qr "../out/PolygonsOTG-$TAG-web.zip" .)
+          (cd out && sha256sum * > SHA256SUMS.txt)
+          ls -l out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: polygons-otg-${{ env.TAG }}
+          path: out/*
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: Polygons OTG ${{ env.TAG }}
+          prerelease: ${{ steps.ver.outputs.pre == 'true' }}
+          generate_release_notes: true
+          body: |
+            Android app `com.graphicmismatch.polygonsotg`, version ${{ steps.ver.outputs.name }} (code ${{ steps.ver.outputs.code }}).
+
+            - `PolygonsOTG-${{ env.TAG }}.apk`: install on a phone or tablet (Android 7.0+).
+            - `PolygonsOTG-${{ env.TAG }}.aab`: bundle for Google Play.
+            - `PolygonsOTG-${{ env.TAG }}-web.zip`: the web build.
+            ${{ steps.sign.outputs.signed == 'true' && '' || '> Signed with a debug key (no release keystore secret set): fine for sideloading, not for Google Play.' }}
+          files: out/*

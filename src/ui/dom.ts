@@ -77,6 +77,8 @@ const ICONS: Record<string, IconDef> = {
   shading: { d: 'M12 3a9 9 0 100 18 9 9 0 000-18z', fill: 'M12 3a9 9 0 010 18z' },
   apply: { d: 'M4 4h16v16H4zM8 12l3 3 5-6' },
   origin: { d: 'M12 2v6M12 16v6M2 12h6M16 12h6', solid: dot(12, 12, 2.4) },
+  boolean: { d: 'M3 3h12v12H3zM9 9h12v12H9z', fill: 'M9 9h6v6H9z' },
+  slice: { d: 'M5 6h14v14H5zM2 13h20', fill: 'M5 13h14v7H5z' },
   // edit tools
   extrude: { d: 'M4 15h16v5H4zM12 12V3M8 7l4-4 4 4', fill: 'M4 15h16v5H4z' },
   inset: { d: 'M3 3h18v18H3zM3 3l5 5M21 3l-5 5M3 21l5-5M21 21l-5-5', fill: 'M8 8h8v8H8z' },
@@ -121,6 +123,63 @@ const ICONS: Record<string, IconDef> = {
   pack: { d: 'M3 3h18v18H3zM3 12h10M13 3v18M13 16h8' },
   tools: { d: 'M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1M15 4v4M9 10v4M17 16v4' },
   image: { d: 'M3 5h18v14H3zM3 16l5-5 4 4 3-3 6 6M16 9h.01' },
+  // texture paint
+  modePaint: { d: 'M4 20c3 0 4-1.5 4-3.5S6.5 13 5 15c-1 1.3-1 3.5-1 5zM8.5 14.5L20 3', bold: 'M14 9l2 2' },
+  pBrush: { d: 'M4 20c3 0 4-1.5 4-3.5S6.5 13 5 15c-1 1.3-1 3.5-1 5zM9 14l11-11', fill: 'M4 20c3 0 4-1.5 4-3.5S6.5 13 5 15c-1 1.3-1 3.5-1 5z' },
+  pPencil: { d: 'M4 20l1-4L16 5l3 3L8 19zM14 7l3 3', solid: 'M3 18h3v3H3z' },
+  pEraser: { d: 'M8 20h12M4 15l9-9 6 6-7 7H8z', fill: 'M4 15l4-4 6 6-2 2H8z' },
+  pFill: { d: 'M5 12l7-7 7 7-7 7zM5 12h14', fill: 'M5 12h14l-7 7z', solid: 'M19 15c1 1.6 2 2.6 2 3.7a2 2 0 01-4 0c0-1.1 1-2.1 2-3.7z' },
+  pPicker: { d: 'M15 4l5 5-2 2-5-5zM13 6L4 15v5h5l9-9', fill: 'M4 15l3-3 5 5-3 3H4z' },
+  pSmudge: { d: 'M7 21V10a2 2 0 014 0v-6a2 2 0 014 0v8M15 9a2 2 0 014 0v6a6 6 0 01-6 6H9', bold: 'M2 6c2-1 3 1 5 0' },
+  pBlur: { d: 'M12 3c3 4 6 7.5 6 11a6 6 0 01-12 0c0-3.5 3-7 6-11z', fill: 'M12 20a6 6 0 006-6H6a6 6 0 006 6z' },
+  pLine: { d: 'M4 20L20 4', solid: dot(4, 20, 2) + dot(20, 4, 2) },
+  pRect: { d: 'M4 6h16v12H4z' },
+  pEllipse: { d: 'M12 5c5 0 9 3.1 9 7s-4 7-9 7-9-3.1-9-7 4-7 9-7z' },
+  pGradient: { d: 'M3 4h18v16H3z', fill: 'M3 4h6v16H3z', solid: 'M9 4h3v16H9z' },
+  pSelect: { d: 'M4 4h3M10 4h4M17 4h3v3M20 10v4M20 17v3h-3M14 20h-4M7 20H4v-3M4 14v-4M4 7V4' },
+  pMove: { d: 'M12 2v20M2 12h20M12 2l-3 3M12 2l3 3M12 22l-3-3M12 22l3-3M2 12l3-3M2 12l3 3M22 12l-3-3M22 12l-3 3', fill: 'M8 8h8v8H8z' },
+  layers: { d: 'M12 3l9 5-9 5-9-5zM3 12.5l9 5 9-5M3 17l9 5 9-5' },
+  swap: { d: 'M7 4v12M4 13l3 3 3-3M17 20V8M14 11l3-3 3 3' },
+  pixelGrid: { d: 'M3 3h18v18H3zM9 3v18M15 3v18M3 9h18M3 15h18' },
+  mirrorY: { d: 'M2 12h2M7 12h2M12 12h2M17 12h2M22 12h0', fill: 'M6 9l6-6 6 6zM6 15l6 6 6-6z' },
+  tile: { d: 'M3 3h8v8H3zM13 3h8v8h-8zM3 13h8v8H3zM13 13h8v8h-8z', fill: 'M13 13h8v8h-8z' },
+  texture: { d: 'M3 3h18v18H3z', fill: 'M3 3h6v6H3zM15 3h6v6h-6zM9 9h6v6H9zM3 15h6v6H3zM15 15h6v6h-6z' },
+  adjust: { d: 'M12 3a9 9 0 100 18 9 9 0 000-18z', fill: 'M12 3a9 9 0 010 18z' },
+  imageOps: { d: 'M4 4h10v10H4zM17 7v10H7', bold: 'M18 14l3 3-3 3' },
+  layout: { d: 'M3 4h18v16H3zM12 4v16' },
+  hardness: { d: 'M12 3a9 9 0 100 18 9 9 0 000-18z', fill: 'M12 7a5 5 0 100 10 5 5 0 000-10z' },
+  opacity: { d: 'M12 3a9 9 0 100 18 9 9 0 000-18zM12 3v18', fill: 'M12 3a9 9 0 010 18z' },
+  wrap: { d: 'M4 8h13a3 3 0 010 6H8M10 11l-3 3 3 3' },
+  viewMenu: { d: 'M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12zM12 9a3 3 0 100 6 3 3 0 000-6z' },
+  array: { d: 'M3 8h5v8H3zM10 8h5v8h-5zM17 8h4v8h-4' },
+  spin: { d: 'M12 4a8 8 0 108 8M20 4v8h-8', solid: dot(12, 12, 2) },
+  reference: { d: 'M4 6h16v12H4zM4 15l4-4 3 3 3-3 6 6', fill: 'M4 6h16v12H4z' },
+  // rigging
+  bone: { d: 'M7 17l10-10M5 15a2.5 2.5 0 103.5 3.5M3.8 19.5L5 15M15.5 5.5A2.5 2.5 0 1019 9M19 9l1.2-4.5L15.5 5.5', solid: dot(7, 17, 1.2) },
+  modePose: { d: 'M12 3a2 2 0 100 4 2 2 0 000-4zM12 7v7M12 14l-4 7M12 14l4 7M12 9l-6 3M12 9l5-4', solid: dot(12, 9, 1.4) },
+  modeWeight: { d: 'M4 20c2-8 6-13 8-16 2 3 6 8 8 16z', fill: 'M7 20c1.5-5 3.5-8 5-10 1.5 2 3.5 5 5 10z' },
+  boneAdd: { d: 'M5 19l9-9M3 21l2-2M16 4v6M13 7h6' },
+  boneExtrude: { d: 'M4 20l7-7M11 13l7-7', solid: dot(11, 13, 2) + dot(18, 6, 1.6) },
+  rig: { d: 'M12 3v5M12 8l-6 5M12 8l6 5M6 13v6M18 13v6', solid: dot(12, 3, 1.6) + dot(12, 8, 1.6) + dot(6, 13, 1.6) + dot(18, 13, 1.6) },
+  symmetrize: { d: 'M12 3v18M9 7L4 12l5 5M15 7l5 5-5 5' },
+  clearPose: { d: 'M4 12a8 8 0 1016 0 8 8 0 00-16 0M4 4l4 4M8 4v4H4' },
+  autoWeights: { d: 'M13 2L4 14h7l-1 8 9-12h-7z', fill: 'M13 2L4 14h7l-1 8 9-12h-7z' },
+  wDraw: { d: 'M4 20c2-8 6-13 8-16 2 3 6 8 8 16z', bold: 'M8 20h8' },
+  // animation
+  play: { d: 'M7 4l13 8-13 8z', fill: 'M7 4l13 8-13 8z' },
+  pause: { d: 'M7 4v16M17 4v16', bold: 'M7 4v16M17 4v16' },
+  key: { d: 'M12 3l7 9-7 9-7-9z', fill: 'M12 3l7 9-7 9-7-9z' },
+  keyDel: { d: 'M12 3l7 9-7 9-7-9zM8 12h8' },
+  prevKey: { d: 'M5 4v16M19 5l-5 7 5 7-5-7z', fill: 'M19 5l-5 7 5 7' },
+  nextKey: { d: 'M19 4v16M5 5l5 7-5 7 5-7z', fill: 'M5 5l5 7-5 7' },
+  autoKey: { d: 'M12 3a9 9 0 100 18 9 9 0 000-18z', solid: dot(12, 12, 4.5) },
+  ik: { d: 'M4 20l6-8 4 6 6-12', solid: dot(20, 6, 2) },
+  film: { d: 'M3 5h18v14H3zM7 5v14M17 5v14M3 9h4M3 15h4M17 9h4M17 15h4' },
+  // uv
+  pin: { d: 'M9 3h6l-1 6 4 4H6l4-4zM12 13v8', fill: 'M9 3h6l-1 6 4 4H6l4-4z' },
+  unpin: { d: 'M9 3h6l-1 6 4 4H6l4-4zM12 13v8M4 4l16 16' },
+  liveUnwrap: { d: 'M4 6h7v7H4zM13 11h7v7h-7zM11 9.5c3 0 4.5-1 5-3M16 6.5l1 3-3 .5', fill: 'M13 11h7v7h-7z' },
+  stretch: { d: 'M3 12h18M7 8l-4 4 4 4M17 8l4 4-4 4', bold: 'M10 9v6M14 9v6' },
 };
 
 export function icon(name: string, size = 22): SVGSVGElement {
@@ -158,8 +217,14 @@ export function icon(name: string, size = 22): SVGSVGElement {
 let tipEl: HTMLElement | null = null;
 let tipTimer = 0;
 let hideTimer = 0;
-let suppressClick = false;
-let pressStart: { x: number; y: number; target: HTMLElement } | null = null;
+/**
+ * Presses are tracked per pointer: a palm resting on a toolbar button while
+ * the pen draws must not cancel, or swallow, a finger tap elsewhere.
+ */
+interface Press { x: number; y: number; target: HTMLElement; timer: number; long: boolean }
+const presses = new Map<number, Press>();
+/** Element whose next click is swallowed because its press was a long-press (show-name only). */
+let suppress: { el: HTMLElement; pointerId: number; until: number } | null = null;
 
 export function tip<T extends HTMLElement>(el: T, text: string): T {
   el.dataset.tip = text;
@@ -192,47 +257,106 @@ export function hideTip(delay = 0) {
   hideTimer = window.setTimeout(() => tipEl?.classList.remove('show'), delay);
 }
 
+/**
+ * Browsers only turn a touch into a click when it is the only pointer on the
+ * screen. While a palm rests on the display (or the pen is down), finger taps
+ * on buttons would therefore do nothing. Here a short, still tap on a control
+ * that ends while other pointers are down activates the control itself; a
+ * native click that still arrives for it is dropped so nothing fires twice.
+ */
+function installMultiPointerTaps(longPresses: () => Map<number, Press>) {
+  const active = new Set<number>();
+  const taps = new Map<number, { x: number; y: number; t: number; el: HTMLElement; crowded: boolean }>();
+  let synthetic: { el: HTMLElement; until: number } | null = null;
+  const CONTROL = 'button, label, a[href], .orow, .swatch, [role="button"]';
+  document.addEventListener('pointerdown', (e) => {
+    const crowded = active.size > 0;
+    active.add(e.pointerId);
+    if (e.pointerType === 'mouse') return;
+    const t = e.target as HTMLElement | null;
+    const el = t?.closest?.(CONTROL) as HTMLElement | null;
+    // other pointers already down: mark the ones before as crowded too
+    for (const tap of taps.values()) tap.crowded = true;
+    if (el && !(el as HTMLButtonElement).disabled) taps.set(e.pointerId, { x: e.clientX, y: e.clientY, t: performance.now(), el, crowded });
+  }, true);
+  document.addEventListener('pointermove', (e) => {
+    const tap = taps.get(e.pointerId);
+    if (tap && Math.hypot(e.clientX - tap.x, e.clientY - tap.y) > 12) taps.delete(e.pointerId);
+  }, true);
+  const forget = (e: PointerEvent) => { active.delete(e.pointerId); taps.delete(e.pointerId); };
+  document.addEventListener('pointercancel', forget, true);
+  document.addEventListener('pointerup', (e) => {
+    const tap = taps.get(e.pointerId);
+    const others = active.size > 1;
+    forget(e);
+    if (!tap || !(others || tap.crowded)) return;
+    if (performance.now() - tap.t > 600 || longPresses().get(e.pointerId)?.long) return;
+    if (!tap.el.isConnected || !tap.el.contains(document.elementFromPoint(e.clientX, e.clientY))) return;
+    synthetic = { el: tap.el, until: performance.now() + 500 };
+    // let the tooltip bookkeeping for this pointer finish first
+    setTimeout(() => tap.el.click(), 0);
+  }, true);
+  document.addEventListener('click', (e) => {
+    const s = synthetic;
+    if (!s) return;
+    if (performance.now() > s.until) { synthetic = null; return; }
+    // our own .click() has isTrusted false; drop the browser's late duplicate
+    if (e.isTrusted && s.el.contains(e.target as Node)) { e.preventDefault(); e.stopPropagation(); synthetic = null; }
+  }, true);
+}
+
 export function installTooltips() {
   const findTip = (e: Event) => (e.target as HTMLElement | null)?.closest?.('[data-tip]') as HTMLElement | null;
   document.addEventListener('pointerdown', (e) => {
-    hideTip();
     const t = findTip(e);
     if (!t) return;
-    pressStart = { x: e.clientX, y: e.clientY, target: t };
-    tipTimer = window.setTimeout(() => {
-      if (!pressStart) return;
+    if (!presses.size) hideTip();
+    const press: Press = { x: e.clientX, y: e.clientY, target: t, long: false, timer: 0 };
+    press.timer = window.setTimeout(() => {
+      if (presses.get(e.pointerId) !== press) return;
+      press.long = true;
       showTip(t);
-      suppressClick = true;
       navigator.vibrate?.(10);
     }, e.pointerType === 'mouse' ? 700 : 450);
+    presses.set(e.pointerId, press);
   }, true);
   document.addEventListener('pointermove', (e) => {
-    if (pressStart && Math.hypot(e.clientX - pressStart.x, e.clientY - pressStart.y) > 10) { pressStart = null; clearTimeout(tipTimer); }
+    const pr = presses.get(e.pointerId);
+    if (pr && !pr.long && Math.hypot(e.clientX - pr.x, e.clientY - pr.y) > 10) { clearTimeout(pr.timer); presses.delete(e.pointerId); }
   }, true);
-  const end = () => {
-    if (pressStart && suppressClick) hideTip(1200);
-    pressStart = null;
-    clearTimeout(tipTimer);
-    // the click (if any) fires right after pointerup; release suppression shortly after
-    if (suppressClick) setTimeout(() => (suppressClick = false), 350);
+  const end = (e: PointerEvent) => {
+    const pr = presses.get(e.pointerId);
+    if (!pr) return;
+    clearTimeout(pr.timer);
+    presses.delete(e.pointerId);
+    if (pr.long) {
+      hideTip(1200);
+      // a long-press only shows the name: swallow the click this pointer is about to make
+      suppress = { el: pr.target, pointerId: e.pointerId, until: performance.now() + 350 };
+    }
   };
   document.addEventListener('pointerup', end, true);
   document.addEventListener('pointercancel', end, true);
   document.addEventListener('click', (e) => {
-    if (suppressClick) { e.preventDefault(); e.stopPropagation(); suppressClick = false; }
+    const s = suppress;
+    if (!s || performance.now() > s.until) { suppress = null; return; }
+    const id = (e as PointerEvent).pointerId;
+    const samePointer = id === undefined || id === -1 || id === s.pointerId;
+    if (samePointer && s.el.contains(e.target as Node)) { e.preventDefault(); e.stopPropagation(); suppress = null; }
   }, true);
   document.addEventListener('contextmenu', (e) => { if (findTip(e)) e.preventDefault(); }, true);
+  installMultiPointerTaps(() => presses);
   // hover tooltips for mouse and hovering pens
   const canHover = () => matchMedia('(any-hover: hover)').matches;
   document.addEventListener('pointerover', (e) => {
-    if (e.pointerType === 'touch' || pressStart || (e.pointerType === 'mouse' && !canHover())) return;
+    if (e.pointerType === 'touch' || presses.size || (e.pointerType === 'mouse' && !canHover())) return;
     const t = findTip(e);
     if (!t) return;
     clearTimeout(tipTimer);
     tipTimer = window.setTimeout(() => showTip(t), 550);
   });
   document.addEventListener('pointerout', (e) => {
-    if (e.pointerType === 'touch' || pressStart) return;
+    if (e.pointerType === 'touch' || presses.size) return;
     const t = findTip(e);
     if (t && !t.contains(e.relatedTarget as Node)) hideTip();
   });

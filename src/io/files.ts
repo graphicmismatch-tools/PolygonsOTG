@@ -1,6 +1,6 @@
 /* ======================================================================
- * Platform file access. In the Android app (Capacitor, same setup as
- * Respite) files are written to the cache and handed to the share sheet,
+ * Platform file access. In the Android app (Capacitor) files are written
+ * to the cache and handed to the share sheet,
  * because <a download> does nothing in a WebView. Opening uses
  * <input type=file>, which Capacitor's WebView client turns into the
  * system file picker. In a browser we use downloads.
@@ -99,4 +99,18 @@ export async function kvGet<T>(key: string): Promise<T | undefined> {
     const d = await db();
     return await new Promise<T | undefined>((res, rej) => { const tx = d.transaction(STORE, 'readonly'); const r = tx.objectStore(STORE).get(key); r.onsuccess = () => res(r.result as T); r.onerror = () => rej(r.error); });
   } catch { return undefined; }
+}
+
+export async function kvDel(key: string) {
+  try {
+    const d = await db();
+    await new Promise<void>((res, rej) => { const tx = d.transaction(STORE, 'readwrite'); tx.objectStore(STORE).delete(key); tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); });
+  } catch { /* ignore */ }
+}
+
+export async function kvKeys(): Promise<string[]> {
+  try {
+    const d = await db();
+    return await new Promise<string[]>((res, rej) => { const tx = d.transaction(STORE, 'readonly'); const r = tx.objectStore(STORE).getAllKeys(); r.onsuccess = () => res(r.result.map(String)); r.onerror = () => rej(r.error); });
+  } catch { return []; }
 }

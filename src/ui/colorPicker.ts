@@ -1,7 +1,7 @@
 import { h, clear, icon } from './dom';
 
 /* ======================================================================
- * Respite / Aseprite-style colour picker: SV square + vertical hue strip,
+ * Aseprite-style colour picker: SV square + vertical hue strip,
  * RGB / HSV slider tabs with number boxes, hex field and a saved palette.
  * HSV is kept as its own state so the hue survives greys and black.
  * ==================================================================== */
@@ -42,11 +42,11 @@ const DEFAULT_PALETTE = [
   '#c8ccd4', '#f2f2f2', '#8a8f99', '#3c3f46', '#1b1c20', '#e8c9a8', '#b07d5a', '#6b4532',
   '#e04a4a', '#f08a3c', '#f2c94c', '#7ccf3a', '#3fb58f', '#4a86f0', '#7a5cf0', '#d65db1',
 ];
-function loadPalette(): string[] {
+export function loadPalette(): string[] {
   try { const j = JSON.parse(localStorage.getItem(PALETTE_KEY) ?? 'null'); if (Array.isArray(j) && j.every((x) => typeof x === 'string')) return j; } catch { /* ignore */ }
   return DEFAULT_PALETTE.slice();
 }
-function savePalette(p: string[]) { try { localStorage.setItem(PALETTE_KEY, JSON.stringify(p)); } catch { /* ignore */ } }
+export function savePalette(p: string[]) { try { localStorage.setItem(PALETTE_KEY, JSON.stringify(p)); } catch { /* ignore */ } }
 
 /** hue memory per picker id so re-rendered pickers keep the hue of greys */
 const hueMemory = new Map<string, { h: number; s: number }>();

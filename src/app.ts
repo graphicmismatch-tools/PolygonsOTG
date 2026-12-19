@@ -1,5 +1,11 @@
 import * as THREE from 'three';
-import { Scene, SceneObject } from './core/scene';
+import { Scene, SceneObject, evalContext, meshToArmature, objMatrix } from './core/scene';
+import { boolean as csgBoolean, slice as csgSlice, BoolOp, BOOL_LABEL, nonManifoldEdges, meshVolume, meshArea } from './core/csg';
+import * as rig from './core/armature';
+import * as rigT from './core/rigTemplates';
+import { makePreset, PresetId } from './core/animPresets';
+import { autoWeights, mirrorWeightsX, topInfluences } from './core/skin';
+import { WeightStroke, WeightBrush, defaultWeightBrush } from './modes/weightPaint';
 import { History } from './core/history';
 import { Mesh, SelectMode, ekey, parseKey } from './core/mesh';
 import * as ops from './core/ops';
@@ -10,12 +16,14 @@ import { V3 } from './core/vec';
 import { Viewport, AppMode, v3 } from './render/viewport';
 import { Gizmo, GizmoKind, GizmoHandle, segDist } from './render/overlay';
 import { Gestures, PInfo, ToolHandler } from './input';
-import { TransformSession, TKind, Axis, vertTarget, objTarget, Snap, Falloff, buildProp, setPropRadius } from './modes/transform';
+import { TransformSession, TKind, Axis, vertTarget, objTarget, boneTarget, boneTargetBones, Snap, Falloff, buildProp, setPropRadius } from './modes/transform';
 import { bevel as bevelOp } from './core/bevel';
 import { remesh, RemeshMode, RemeshInfo, defaultRemeshSize } from './core/remesh';
 import { decimate, DecimateMode, unsubdivide } from './core/decimate';
 import { SculptStroke, BrushSettings, defaultBrush } from './modes/sculpt';
-import { kvGet, kvSet } from './io/files';
+import { kvGet, kvSet, kvDel, kvKeys } from './io/files';
+import { Painter } from './modes/paint';
+import { PAINT_TOOLS } from './modes/paint';
 
 export type SelOp = 'set' | 'add' | 'sub';
 export type EditTool = 'select' | 'loopcut' | 'knife';
@@ -30,6 +38,8 @@ export interface Settings {
   panelOpen: boolean;
   leftHanded: boolean;
   proportional: { enabled: boolean; falloff: Falloff; radius: number };
+  /** Re-solve UV islands while pins move or seams change. */
+  liveUnwrap: boolean;
 }
 
 export interface ParamDef { name: string; value: number; min: number; max: number; step: number; drag: number; int?: boolean }
@@ -52,6 +62,15 @@ export class App {
   selOp: SelOp = 'set';
   tool: EditTool = 'select';
   brush: BrushSettings = defaultBrush();
+  wbrush: WeightBrush = defaultWeightBrush();
+  /** Vertex group (bone name) painted in weight mode. */
+  weightGroup: string | null = null;
+  /** Timeline */
+  frame = 1;
+  playing = false;
+  autoKey = false;
+  private playStart = 0;
+  private playFrom = 1;
   modal: Modal | null = null;
   settings: Settings = {
     mirrorX: false,
@@ -63,6 +82,7 @@ export class App {
     panelOpen: false,
     leftHanded: false,
     proportional: { enabled: false, falloff: 'smooth', radius: 1 },
+    liveUnwrap: false,
   };
   hover: { x: number; y: number; type: PInfo['type'] } | null = null;
   private box: { x0: number; y0: number; x1: number; y1: number } | null = null;
@@ -77,9 +97,20 @@ export class App {
   private autosaveTimer = 0;
   /** Set by the UV editor when present. */
   uvRedraw: () => void = () => {};
+  /** Set by the 2D texture editor when present. */
+  paintRedraw: () => void = () => {};
+  painter: Painter;
+  /** Cap on the 3D view's pixel ratio (performance setting). */
+  maxDpr = 2;
+  /** Layer versions already written to IndexedDB (incremental autosave). */
+  private savedLayers = new Map<string, number>();
+  private layerKeysCleaned = false;
 
-  constructor(canvas: HTMLCanvasElement, private overlayCanvas: HTMLCanvasElement, private container: HTMLElement) {
-    this.vp = new Viewport(canvas);
+  constructor(canvas: HTMLCanvasElement, private overlayCanvas: HTMLCanvasElement, private container: HTMLElement, opts: { antialias?: boolean } = {}) {
+    this.vp = new Viewport(canvas, opts);
+    this.painter = new Painter(this);
+    this.vp.imageTexture = (o) => { const d = this.scene.imageOf(o); return d ? this.painter.store.texture(d) : null; };
+    this.vp.onBeforeRender = () => this.painter.store.flushAll(this.scene.usedImages());
     this.overlay = overlayCanvas.getContext('2d')!;
     this.history = new History(this.scene, () => this.mode);
     this.history.onChange = () => this.emit('history');
@@ -118,8 +149,22 @@ export class App {
   changed() {
     this.redraw();
     this.emit('change');
+    this.scheduleAutosave();
+  }
+
+  scheduleAutosave(ms = 1500) {
     clearTimeout(this.autosaveTimer);
-    this.autosaveTimer = window.setTimeout(() => this.autosave(), 1500);
+    this.autosaveTimer = window.setTimeout(() => this.autosave(), ms);
+  }
+
+  /**
+   * Texture pixels changed. `structural`: size / layers changed (texture objects are rebuilt).
+   * `notify`: tell the UI and autosave (skipped for the many updates during a stroke).
+   */
+  paintChanged(structural = false, notify = true) {
+    if (structural) this.redraw(); else this.vp.requestRender();
+    this.paintRedraw();
+    if (notify) { this.emit('paint'); this.scheduleAutosave(2500); }
   }
 
   status(text: string, ms = 2500) {
@@ -131,7 +176,7 @@ export class App {
 
   resize() {
     const r = this.container.getBoundingClientRect();
-    const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+    const dpr = Math.min(window.devicePixelRatio || 1, this.maxDpr);
     this.vp.resize(r.width, r.height, dpr);
     this.overlayCanvas.width = Math.round(r.width * dpr);
     this.overlayCanvas.height = Math.round(r.height * dpr);
@@ -143,16 +188,46 @@ export class App {
   get active(): SceneObject | null { return this.scene.active; }
   get editObj(): SceneObject | null { return this.isEditLike ? this.scene.active : null; }
   get isEditLike() { return this.mode === 'edit' || this.mode === 'uv'; }
+  /** Active object when it is an armature. */
+  get armObj(): SceneObject | null { return this.active?.armature ? this.active : null; }
+  /** Edit-mode picking sees through surfaces (x-ray, or bones that sit inside meshes). */
+  private get seeThrough() { return this.vp.settings.xray || !!this.editObj?.armature; }
 
   /* ================================================================ persistence */
+  private saving = false;
   async autosave() {
-    await kvSet('autosave', this.scene.toJSON());
+    if (this.saving) { this.scheduleAutosave(800); return; }
+    if (this.stroking) { this.scheduleAutosave(800); return; }
+    this.saving = true;
+    try {
+      const json = this.scene.toJSON();
+      // pixels of changed layers only (raw buffers: no PNG encoding on the device)
+      const alive = new Set<string>();
+      for (const d of this.scene.usedImages()) for (const l of d.layers) {
+        alive.add(l.id);
+        if (this.savedLayers.get(l.id) === l.version) continue;
+        await kvSet(`layer:${l.id}`, { w: d.width, h: d.height, data: l.data.slice() });
+        this.savedLayers.set(l.id, l.version);
+      }
+      await kvSet('autosave', json);
+      // forget layers that are gone
+      if (!this.layerKeysCleaned) { this.layerKeysCleaned = true; for (const k of await kvKeys()) if (k.startsWith('layer:')) this.savedLayers.set(k.slice(6), this.savedLayers.get(k.slice(6)) ?? -1); }
+      for (const id of [...this.savedLayers.keys()]) if (!alive.has(id)) { await kvDel(`layer:${id}`); this.savedLayers.delete(id); }
+    } finally { this.saving = false; }
   }
 
   async restore(): Promise<boolean> {
     const j = await kvGet<ReturnType<Scene['toJSON']>>('autosave');
     if (!j || !j.objects) return false;
-    try { this.scene.load(j); } catch { return false; }
+    try {
+      const px = new Map<string, Uint8ClampedArray>();
+      for (const m of j.images ?? []) for (const l of m.layers) {
+        const rec = await kvGet<{ w: number; h: number; data: Uint8ClampedArray }>(`layer:${l.id}`);
+        if (rec?.data) px.set(l.id, rec.data);
+      }
+      this.scene.load(j, (id) => px.get(id));
+      for (const d of this.scene.images.values()) for (const l of d.layers) if (px.has(l.id)) this.savedLayers.set(l.id, l.version);
+    } catch { return false; }
     this.mode = 'object';
     this.history.clear();
     this.changed();
@@ -164,6 +239,7 @@ export class App {
     this.scene.objects = [];
     this.scene.selected.clear();
     this.scene.activeId = null;
+    this.scene.images.clear();
     this.mode = 'object';
     if (withCube) this.scene.add(new SceneObject('Cube', createPrimitive('cube')));
     this.history.clear();
@@ -172,10 +248,10 @@ export class App {
     this.changed();
   }
 
-  loadProject(json: any) {
+  loadProject(json: any, layerData: (id: string) => Uint8ClampedArray | null | undefined = () => null) {
     if (json?.format !== 'polygons-otg') throw new Error('Not a Polygons OTG project');
     this.cancelModal();
-    this.scene.load(json);
+    this.scene.load(json, layerData);
     this.mode = 'object';
     this.history.clear();
     this.emit('mode');
@@ -198,9 +274,9 @@ export class App {
     if (s) { this.afterRestore(); this.status(`Redo ${s.label}`); }
   }
   private afterRestore() {
-    if (this.isEditLike || this.mode === 'sculpt') {
+    if (this.mode !== 'object') {
       const a = this.active;
-      if (!a || (this.mode === 'sculpt' && !a.mesh.faces.length)) this.setMode('object');
+      if (!a || ((this.mode === 'sculpt' || this.mode === 'weight' || this.mode === 'paint') && !a.mesh.faces.length) || (this.mode === 'pose' && !a.armature)) this.setMode('object');
     }
     this.changed();
   }
@@ -221,6 +297,10 @@ export class App {
     if (m !== 'object') {
       if (!a) { this.status('Select an object first'); return; }
       if (m === 'sculpt' && !a.mesh.faces.length) { this.status('Sculpting needs a mesh with faces'); return; }
+      if (a.armature && (m === 'sculpt' || m === 'uv' || m === 'weight' || m === 'paint')) { this.status('Armatures have Object, Edit and Pose modes'); return; }
+      if (!a.armature && m === 'pose') { this.status('Pose mode is for armatures'); return; }
+      if (m === 'weight' && !a.mesh.faces.length) { this.status('Weight painting needs a mesh with faces'); return; }
+      if (m === 'paint' && !a.mesh.faces.length) { this.status('Texture painting needs a mesh with faces'); return; }
       this.scene.selected = new Set([a.id]);
       a.visible = true;
     }
@@ -228,7 +308,11 @@ export class App {
     this.tool = 'select';
     this.preselect = null;
     this.loopPreview = null;
-    if (m === 'uv') this.vp.settings.checker = true;
+    if (m === 'uv') this.vp.settings.checker = !a?.material.image && !a?.material.texture;
+    if (m === 'paint') this.vp.settings.checker = false;
+    this.painter.cursor3d = null;
+    if (m === 'weight') this.ensureWeightGroup();
+    if (a?.armature && m === 'edit') this.selectMode = this.selectMode === 'face' ? 'vert' : this.selectMode;
     this.emit('mode');
     this.changed();
   }
@@ -248,7 +332,7 @@ export class App {
     this.changed();
   }
 
-  setTool(t: EditTool) { this.tool = t; this.loopPreview = null; this.emit('mode'); this.redraw(); }
+  setTool(t: EditTool) { if (t !== 'select' && this.armGuard()) return; this.tool = t; this.loopPreview = null; this.emit('mode'); this.redraw(); }
 
   /* ================================================================ navigation */
   zoomAt(f: number, x: number, y: number) {
@@ -300,6 +384,31 @@ export class App {
   }
 
   setView(v: 'front' | 'back' | 'left' | 'right' | 'top' | 'bottom') { this.vp.cam.setView(v); this.redraw(); }
+
+  /** Turn smoothly to a standard view (orientation gizmo). */
+  animateView(v: 'front' | 'back' | 'left' | 'right' | 'top' | 'bottom') {
+    const cam = this.vp.cam;
+    const from = { yaw: cam.yaw, pitch: cam.pitch };
+    cam.setView(v);
+    const to = { yaw: cam.yaw, pitch: cam.pitch };
+    cam.yaw = from.yaw; cam.pitch = from.pitch;
+    let dy = (to.yaw - from.yaw) % (Math.PI * 2);
+    if (dy > Math.PI) dy -= Math.PI * 2;
+    if (dy < -Math.PI) dy += Math.PI * 2;
+    const t0 = performance.now(), dur = 220;
+    const step = () => {
+      const t = Math.min(1, (performance.now() - t0) / dur);
+      const e = t * t * (3 - 2 * t);
+      cam.yaw = from.yaw + dy * e;
+      cam.pitch = from.pitch + (to.pitch - from.pitch) * e;
+      this.redraw();
+      if (t < 1) requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  }
+
+  /** Extra drawing after each render (orientation gizmo). */
+  afterOverlay: () => void = () => {};
   toggleOrtho() { this.vp.cam.ortho = !this.vp.cam.ortho; this.emit('mode'); this.redraw(); }
 
   /* ================================================================ pivot & selection info */
@@ -312,6 +421,15 @@ export class App {
       const box = new THREE.Box3();
       for (const v of vs) box.expandByPoint(v3(a.mesh.verts[v]).applyMatrix4(M));
       return box.getCenter(new THREE.Vector3());
+    }
+    if (this.mode === 'pose') {
+      const o = this.armObj;
+      if (!o || !o.armature!.selected.length) return null;
+      const ends = this.vp.boneEndsWorld(o);
+      const c = new THREE.Vector3();
+      let n = 0;
+      for (const b of o.armature!.selected) if (ends[b]) { c.add(ends[b][0]); n++; }
+      return n ? c.divideScalar(n) : null;
     }
     if (this.mode === 'object') {
       const objs = this.selectedObjects();
@@ -354,6 +472,11 @@ export class App {
       const pr = this.settings.proportional;
       if (pr.enabled) t.prop = buildProp(a, vs, this.vp.objectMatrix(a), pr.radius, pr.falloff, pr.radius * 3);
       return t;
+    }
+    if (this.mode === 'pose') {
+      const o = this.armObj;
+      if (!o || !o.armature!.selected.length) return null;
+      return boneTarget(o, o.armature!.selected.slice());
     }
     if (this.mode === 'object') {
       const objs = this.selectedObjects();
@@ -399,6 +522,8 @@ export class App {
     if (m.kind === 'transform') {
       m.session.endDrag();
       m.onConfirm?.();
+      const t = m.session.target;
+      if (t.kind === 'bones' && this.autoKey) this.keyBones(t.obj, boneTargetBones(t));
     } else m.flush?.();
     this.emit('modal');
     this.changed();
@@ -424,7 +549,7 @@ export class App {
    */
   startParamOp(label: string, params: ParamDef[], op: (m: Mesh, v: number[]) => Mesh | void, opts: { heavy?: boolean; report?: (m: Mesh) => string } = {}) {
     const a = this.isEditLike ? this.editObj : this.active;
-    if (!a) return;
+    if (!a || this.armGuard() || a.armature) return;
     this.confirmModal();
     this.record(label);
     const before = a.mesh.clone();
@@ -500,8 +625,19 @@ export class App {
       };
     }
 
-    // 2. sculpt
+    // 2. sculpt / weight paint / texture paint
     if (this.mode === 'sculpt') return this.beginSculpt(x, y, p);
+    if (this.mode === 'weight') return this.beginWeightPaint(x, y, p);
+    if (this.mode === 'paint') {
+      const h = this.painter.begin3D(x, y, p);
+      if (!h) return null;
+      this.stroking = true;
+      return {
+        move: (mx, my, mp) => h.move(mx, my, mp),
+        end: (ex, ey, ep) => { this.stroking = false; h.end(ex, ey, ep); this.vp.requestRender(); },
+        cancel: () => { this.stroking = false; h.cancel(); this.vp.requestRender(); },
+      };
+    }
 
     // 2b. knife: any single-pointer drag draws a cut line
     if (this.isEditLike && this.tool === 'knife') return this.knifeHandler(x, y, p);
@@ -521,7 +657,49 @@ export class App {
       const hit = this.vp.pickObject(this.scene, x, y);
       if (hit && this.scene.selected.has(hit.obj.id)) return this.dragToMove(x, y, p, () => {});
     }
+    // 5. pose: drag a bone to rotate it about its head
+    if (this.mode === 'pose' && this.armObj) {
+      const o = this.armObj, arm = o.armature!;
+      const b = this.vp.pickBone(o, x, y, this.pickRadius(p));
+      if (b >= 0) return this.dragToRotateBone(o, arm, b, x, y, p);
+    }
     return null;
+  }
+
+  private dragToRotateBone(o: SceneObject, arm: rig.Armature, b: number, x: number, y: number, p: PInfo): ToolHandler {
+    let s: TransformSession | null = null;
+    const slop = p.type === 'touch' ? 10 : p.type === 'pen' ? 8 : 5;
+    return {
+      move: (mx, my) => {
+        if (!s) {
+          if (Math.hypot(mx - x, my - y) < slop) return;
+          if (!arm.selected.includes(b)) { arm.selected = [b]; }
+          arm.active = b;
+          this.changed();
+          s = this.startTransform('rotate', 'drag');
+          s?.beginDrag(x, y);
+        }
+        s?.drag(mx, my);
+      },
+      end: (ex, ey, ep) => { if (s) this.confirmModal(); else this.tap(ex, ey, ep, 1); },
+      cancel: () => { if (s) this.cancelModal(); },
+    };
+  }
+
+  private beginWeightPaint(x: number, y: number, p: PInfo): ToolHandler | null {
+    const a = this.active;
+    if (!a || a.armature) return null;
+    const g = this.ensureWeightGroup();
+    if (!g) { this.status('Bind the mesh to an armature first (Object mode → Rig)'); return null; }
+    this.record('Weight paint');
+    this.stroking = true;
+    const stroke = new WeightStroke(a, this.vp, this.wbrush, g, () => this.redraw(), (changed) => {
+      this.stroking = false;
+      if (!changed) this.history.cancelLast();
+      this.changed();
+    }, () => this.keyInvert);
+    if (!stroke.begin(x, y, p) && p.type === 'touch') { this.stroking = false; this.history.cancelLast(); return null; }
+    return stroke;
   }
 
   private gizmoDrag(h: GizmoHandle, x: number, y: number): ToolHandler {
@@ -613,7 +791,7 @@ export class App {
   }
 
   private beginBox(x: number, y: number, p: PInfo): ToolHandler | null {
-    if (this.mode === 'sculpt' || this.modal) return null;
+    if (this.mode === 'sculpt' || this.mode === 'paint' || this.modal) return null;
     if (this.isEditLike && this.tool === 'loopcut') return null;
     this.box = { x0: x, y0: y, x1: x, y1: y };
     const op: SelOp = p.shift ? 'add' : p.ctrl ? 'sub' : this.selOp;
@@ -633,7 +811,8 @@ export class App {
       this.selectObject(hit?.obj ?? null, op);
       return;
     }
-    if (this.mode === 'sculpt') return;
+    if (this.mode === 'sculpt' || this.mode === 'weight' || this.mode === 'paint') return;
+    if (this.mode === 'pose') { this.selectBoneAt(x, y, p, op); return; }
     const a = this.editObj;
     if (!a) return;
     if (this.tool === 'loopcut') {
@@ -647,6 +826,7 @@ export class App {
 
   private onHover(x: number, y: number, p: PInfo | null) {
     this.hover = p && x >= 0 ? { x, y, type: p.type } : null;
+    if (this.mode === 'paint') { this.painter.hover3D(this.hover ? x : -1, y); this.vp.requestRender(); return; }
     // gizmo hot state
     const prevHot = this.gizmo.hot;
     this.gizmo.hot = this.hover && !this.modal ? this.gizmo.hit(x, y, p?.type === 'pen' ? 14 : 12) : null;
@@ -682,7 +862,7 @@ export class App {
     const m = a.mesh;
     this.vp.cam.update();
     const camKey = this.vp.cam.camera.matrixWorld.elements.map((x) => x.toFixed(5)).join(',') + this.vp.cam.distance + this.vp.width + this.vp.height + this.vp.cam.ortho;
-    const key = `${a.id}|${m.version}|${camKey}|${this.vp.settings.xray}|${a.position}|${a.rotation}|${a.scale}`;
+    const key = `${a.id}|${m.version}|${camKey}|${this.seeThrough}|${a.position}|${a.rotation}|${a.scale}`;
     if (this.projCache?.key === key) return this.projCache;
     const M = this.vp.objectMatrix(a);
     const n = m.verts.length;
@@ -693,7 +873,7 @@ export class App {
       w.set(...m.verts[i]).applyMatrix4(M);
       const s = this.vp.project(w);
       pts[i * 2] = s.x; pts[i * 2 + 1] = s.y;
-      vis[i] = s.behind ? 0 : this.vp.settings.xray ? 1 : this.vp.isVisible(w) ? 1 : 0;
+      vis[i] = s.behind ? 0 : this.seeThrough ? 1 : this.vp.isVisible(w) ? 1 : 0;
     }
     this.projCache = { key, pts, vis };
     return this.projCache;
@@ -721,7 +901,7 @@ export class App {
       const ax = P.pts[e.a * 2], ay = P.pts[e.a * 2 + 1], bx = P.pts[e.b * 2], by = P.pts[e.b * 2 + 1];
       const d = segDist(x, y, ax, ay, bx, by);
       if (d >= bd) continue;
-      if (!this.vp.settings.xray && !P.vis[e.a] && !P.vis[e.b]) {
+      if (!this.seeThrough && !P.vis[e.a] && !P.vis[e.b]) {
         // check midpoint visibility for long edges whose ends are hidden
         const mid = v3(a.mesh.verts[e.a]).add(v3(a.mesh.verts[e.b])).multiplyScalar(0.5).applyMatrix4(M);
         if (!this.vp.isVisible(mid)) continue;
@@ -809,6 +989,21 @@ export class App {
       this.changed();
       return;
     }
+    if (this.mode === 'pose') {
+      const o = this.armObj;
+      if (!o) return;
+      const arm = o.armature!;
+      const sel = new Set(op === 'set' ? [] : arm.selected);
+      this.vp.boneEndsWorld(o).forEach(([h, t], i) => {
+        const s = this.vp.project(h.clone().lerp(t, 0.5));
+        if (!inside(s.x, s.y)) return;
+        if (op === 'sub') sel.delete(i); else sel.add(i);
+      });
+      arm.selected = [...sel];
+      if (!sel.has(arm.active)) arm.active = arm.selected[0] ?? -1;
+      this.changed();
+      return;
+    }
     const a = this.editObj;
     if (!a) return;
     const m = a.mesh;
@@ -829,7 +1024,7 @@ export class App {
         const c = v3(m.faceCenter(fi)).applyMatrix4(M);
         const s = this.vp.project(c);
         if (!inside(s.x, s.y)) return;
-        if (!this.vp.settings.xray && !this.vp.isVisible(c) && !f.v.some((v) => P.vis[v])) return;
+        if (!this.seeThrough && !this.vp.isVisible(c) && !f.v.some((v) => P.vis[v])) return;
         if (op === 'sub') m.selF.delete(fi); else m.selF.add(fi);
       });
       m.flush('face');
@@ -849,13 +1044,14 @@ export class App {
 
   /* ================================================================ overlay */
   private drawOverlay() {
+    this.afterOverlay();
     const ctx = this.overlay;
     const dpr = this.vp.dpr;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, this.overlayCanvas.width, this.overlayCanvas.height);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     // gizmo
-    const showGizmo = this.settings.gizmo !== 'none' && (this.mode === 'object' || this.isEditLike) && (!this.modal || (this.modal.kind === 'transform' && this.modal.flavor === 'drag'));
+    const showGizmo = this.settings.gizmo !== 'none' && (this.mode === 'object' || this.isEditLike || this.mode === 'pose') && (!this.modal || (this.modal.kind === 'transform' && this.modal.flavor === 'drag'));
     const pivot = showGizmo ? (this.modal?.kind === 'transform' ? this.modal.session.pivot.clone().applyMatrix4(this.modal.session.matrix()) : this.selectionPivot()) : null;
     this.gizmo.update(this.vp, pivot, this.settings.gizmo);
     this.gizmo.draw(ctx, this.activeHandle);
@@ -944,7 +1140,23 @@ export class App {
       }
       ctx.stroke();
     }
+    // weight brush cursor
+    if (this.mode === 'weight' && this.hover) {
+      const r = this.wbrush.radius;
+      ctx.strokeStyle = this.keyInvert ? '#6fb6ff' : '#ffffff';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(this.hover.x, this.hover.y, r, 0, Math.PI * 2); ctx.stroke();
+    }
     // sculpt brush cursor
+    if (this.mode === 'paint' && this.painter.cursor3d && (this.hover || this.stroking)) {
+      const c = this.painter.cursor3d;
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(c.x, c.y, Math.max(2, c.r), 0, Math.PI * 2); ctx.stroke();
+      ctx.strokeStyle = 'rgba(0,0,0,0.6)';
+      ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.arc(c.x, c.y, Math.max(2, c.r) + 1.5, 0, Math.PI * 2); ctx.stroke();
+    }
     if (this.mode === 'sculpt' && this.hover) {
       let r = this.brush.radius;
       ctx.strokeStyle = this.brush.invert !== this.keyInvert ? '#6fb6ff' : '#ffffff';
@@ -976,6 +1188,7 @@ export class App {
   addPrimitive(type: PrimitiveType) {
     this.confirmModal();
     const label = PRIMITIVES.find((p) => p.type === type)!.label;
+    if (this.isEditLike && this.active && this.armGuard()) return;
     if (this.isEditLike && this.active) {
       // add into the edited mesh
       this.record(`Add ${label}`);
@@ -1003,6 +1216,27 @@ export class App {
     this.scene.add(o);
     this.changed();
     this.status(`Added ${label}`);
+  }
+
+  /** Add an unlit, upright image plane facing the camera's front (+Z), sized `size` on its long side. */
+  addReferenceImage(url: string, aspect: number, name = 'Reference') {
+    this.confirmModal();
+    if (this.mode !== 'object') this.setMode('object');
+    this.record('Add reference image');
+    const o = new SceneObject(this.scene.uniqueName(name.replace(/\s/g, '') || 'Reference'), createPrimitive('plane'));
+    const t = this.vp.cam.target;
+    const size = 4;
+    o.position = [round(t.x), round(t.y), round(t.z)];
+    o.rotation = [Math.PI / 2, 0, 0];
+    o.scale = aspect >= 1 ? [size / 2, 1, size / 2 / aspect] : [size / 2 * aspect, 1, size / 2];
+    o.material.texture = url;
+    o.material.unlit = true;
+    o.material.color = '#ffffff';
+    o.material.roughness = 1;
+    o.material.metalness = 0;
+    this.scene.add(o);
+    this.changed();
+    this.status('Added reference image (unlit plane; lower its opacity in Paint → Texture)');
   }
 
   deleteObjects() {
@@ -1035,23 +1269,195 @@ export class App {
     if (objs.length < 2 || !a) { this.status('Select 2+ objects (active receives)'); return; }
     this.record('Join');
     const Ainv = this.vp.objectMatrix(a).invert();
+    if (a.armature || objs.some((o) => o.armature)) { this.history.cancelLast(); this.status('Armatures can\'t be joined'); return; }
     for (const o of objs) {
       if (o === a) continue;
       const M = Ainv.clone().multiply(this.vp.objectMatrix(o));
       const m = o.mesh;
       const off = a.mesh.verts.length;
       for (const p of m.verts) { const v = v3(p).applyMatrix4(M); a.mesh.verts.push([v.x, v.y, v.z]); }
-      for (const f of m.faces) a.mesh.faces.push({ v: f.v.map((x) => x + off), uv: f.uv.map((u) => [u[0], u[1]]) });
+      if (m.groups.length || a.mesh.groups.length) {
+        // keep vertex groups: map the joined mesh's groups onto the receiver's
+        const gmap = m.groups.map((g) => a.mesh.groupIndex(g, true));
+        while (a.mesh.vw.length < off) a.mesh.vw.push([]);
+        for (let i = 0; i < m.verts.length; i++) a.mesh.vw[off + i] = m.weightsOf(i).map(([g, w]) => [gmap[g], w]);
+      }
+      for (const f of m.faces) a.mesh.faces.push({ v: f.v.map((x) => x + off), uv: f.uv.map((u) => [u[0], u[1]]), ...(f.pin ? { pin: f.pin.slice() } : {}) });
       for (const [x, y] of m.looseEdges) a.mesh.looseEdges.push([x + off, y + off]);
       for (const k of m.seams) { const [x, y] = parseKey(k); a.mesh.seams.add(ekey(x + off, y + off)); }
       // flip faces if the joined object's transform mirrors geometry
-      if (M.determinant() < 0) for (let i = a.mesh.faces.length - m.faces.length; i < a.mesh.faces.length; i++) { a.mesh.faces[i].v.reverse(); a.mesh.faces[i].uv.reverse(); }
+      if (M.determinant() < 0) for (let i = a.mesh.faces.length - m.faces.length; i < a.mesh.faces.length; i++) { a.mesh.faces[i].v.reverse(); a.mesh.faces[i].uv.reverse(); a.mesh.faces[i].pin?.reverse(); }
       this.scene.remove(o.id);
     }
     a.mesh.changed();
     this.scene.selected = new Set([a.id]);
     this.scene.activeId = a.id;
     this.changed();
+  }
+
+  /* ================================================================ CAD: booleans, slicing */
+  /** Selected mesh objects other than the active one (boolean operands / cutters). */
+  boolOperands(): SceneObject[] {
+    const a = this.active;
+    return this.selectedObjects().filter((o) => o !== a && !o.armature && o.mesh.faces.length > 0);
+  }
+
+  /** Mesh of an object with its modifiers applied (what you see). */
+  private evaluatedMesh(o: SceneObject): Mesh {
+    return o.modifiers.some((m) => m.enabled) ? evaluate(o.mesh, o.modifiers, evalContext(this.scene, o)) : o.mesh;
+  }
+
+  /**
+   * Destructive boolean: the active object is cut / merged with every other
+   * selected mesh object. Cutters are deleted, hidden or kept as wireframes.
+   */
+  booleanObjects(op: BoolOp, cutters: 'delete' | 'hide' | 'wire' = 'delete') {
+    if (this.mode !== 'object') this.setMode('object');
+    const a = this.active;
+    const label = BOOL_LABEL[op];
+    if (!a || a.armature || !a.mesh.faces.length) { this.status('Select the cutters, then the object to cut last (it becomes active)', 4000); return; }
+    const others = this.boolOperands();
+    if (!others.length) { this.status(`${label}: also select the object(s) to ${op === 'union' ? 'merge with' : op === 'difference' ? 'cut away' : 'intersect with'} ${a.name}`, 4000); return; }
+    this.status(`${label}…`, 0);
+    // let the busy hint paint before the (possibly long) computation
+    setTimeout(() => {
+      this.record(`Boolean ${label}`);
+      const t0 = performance.now();
+      const inv = objMatrix(a).invert();
+      const open = [a, ...others].filter((o) => nonManifoldEdges(o === a ? o.mesh : this.evaluatedMesh(o)) > 0).map((o) => o.name);
+      let m = a.mesh;
+      for (const o of others) m = csgBoolean(m, this.evaluatedMesh(o), op, { matrix: inv.clone().multiply(objMatrix(o)) });
+      a.mesh = m;
+      m.changed();
+      for (const o of others) {
+        if (cutters === 'delete') this.scene.remove(o.id);
+        else if (cutters === 'hide') o.visible = false;
+        else o.display = 'wire';
+      }
+      this.scene.selected = new Set([a.id]);
+      this.scene.activeId = a.id;
+      this.changed();
+      const ms = Math.round(performance.now() - t0);
+      this.status(`${label}: ${m.faces.length} faces · ${ms} ms${open.length ? ` · ${open.join(', ')} ${open.length > 1 ? 'are' : 'is'} not closed, so the result may have holes` : ''}`, open.length ? 7000 : 3500);
+    }, 30);
+  }
+
+  /** Non-destructive boolean: Boolean modifiers on the active object, one per other selected object (shown as wireframe cutters). */
+  addBooleanModifier(op: BoolOp) {
+    if (this.mode !== 'object') this.setMode('object');
+    const a = this.active;
+    if (!a || a.armature) { this.status('Select the cutters, then the object to cut last (it becomes active)', 4000); return; }
+    const others = this.boolOperands();
+    this.record(`Add Boolean ${BOOL_LABEL[op]}`);
+    if (!others.length) { a.modifiers.push({ ...newModifier('boolean'), boolOp: op }); this.changed(); this.status('Boolean modifier added: pick its object in the Modifiers panel', 4000); return; }
+    for (const o of others) {
+      a.modifiers.push({ ...newModifier('boolean'), boolOp: op, target: o.id });
+      if (op !== 'union') o.display = 'wire';
+    }
+    this.scene.selected = new Set([a.id, ...others.map((o) => o.id)]);
+    this.changed();
+    this.status(`Live ${BOOL_LABEL[op].toLowerCase()}: move, rotate or edit ${others.length > 1 ? 'the cutters' : others[0].name} and ${a.name} updates. Apply the modifier to make it permanent.`, 5000);
+  }
+
+  /** Bounding-box size of an object's mesh in its own space (before object scale). */
+  extents(o: SceneObject): V3 {
+    if (!o.mesh.verts.length) return [0, 0, 0];
+    const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+    for (const p of o.mesh.verts) for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], p[k]); hi[k] = Math.max(hi[k], p[k]); }
+    return [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+  }
+
+  /** World-space size, surface area and (for closed meshes) volume of the active object, with modifiers. */
+  measure() {
+    const a = this.active;
+    if (!a || a.armature) return;
+    const m = this.evaluatedMesh(a).clone();
+    const M = objMatrix(a);
+    m.verts = m.verts.map((p) => { const v = v3(p).applyMatrix4(M); return [v.x, v.y, v.z] as V3; });
+    m.changed();
+    const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+    for (const p of m.verts) for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], p[k]); hi[k] = Math.max(hi[k], p[k]); }
+    const f = (x: number) => (Math.abs(x) >= 100 ? x.toFixed(1) : Math.abs(x) >= 1 ? x.toFixed(3) : x.toPrecision(3));
+    const open = nonManifoldEdges(m);
+    const size = m.verts.length ? `${f(hi[0] - lo[0])} × ${f(hi[1] - lo[1])} × ${f(hi[2] - lo[2])}` : '—';
+    this.status(`${a.name}: ${size} · area ${f(meshArea(m))}${open ? ` · not closed (${open} open edge${open === 1 ? '' : 's'}), no volume` : ` · volume ${f(Math.abs(meshVolume(m)))} · watertight`}`, 8000);
+  }
+
+  setObjectDisplay(o: SceneObject, display: 'solid' | 'wire') {
+    this.record('Display');
+    o.display = display;
+    this.changed();
+  }
+
+  /** Cut the active object with a plane along one of its axes (live parameters). */
+  sliceObject() {
+    if (this.mode !== 'object' && !this.isEditLike) this.setMode('object');
+    const a = this.active;
+    if (!a || a.armature || !a.mesh.faces.length) { this.status('Slice needs a mesh object'); return; }
+    let kept = '';
+    const params: ParamDef[] = [
+      { name: 'Axis X/Y/Z', value: 1, min: 0, max: 2, step: 1, drag: 0.02, int: true },
+      { name: 'Position', value: 0, min: -1, max: 1, step: 0.05, drag: 0.004 },
+      { name: 'Keep both/+/−', value: 0, min: 0, max: 2, step: 1, drag: 0.02, int: true },
+      { name: 'Fill cut', value: 1, min: 0, max: 1, step: 1, drag: 0.02, int: true },
+    ];
+    this.startParamOp('Slice', params, (m, v) => {
+      const ax = v[0] as 0 | 1 | 2;
+      let lo = Infinity, hi = -Infinity;
+      for (const p of m.verts) { lo = Math.min(lo, p[ax]); hi = Math.max(hi, p[ax]); }
+      const at = (lo + hi) / 2 + v[1] * (hi - lo) / 2;
+      const n: V3 = [0, 0, 0]; n[ax] = 1;
+      const { above, below } = csgSlice(m, n, at, v[3] === 1);
+      if (v[2] === 1) { kept = 'upper part'; return above; }
+      if (v[2] === 2) { kept = 'lower part'; return below; }
+      kept = 'both parts';
+      return joinMeshes(above, below);
+    }, { report: (m) => `Slice: kept ${kept} · ${m.faces.length} faces${kept === 'both parts' ? ' · Separate parts splits them into objects' : ''}` });
+  }
+
+  /** Split the active object(s) into one object per connected part. */
+  separateParts() {
+    if (this.mode !== 'object') this.setMode('object');
+    const objs = this.selectedObjects().filter((o) => !o.armature && o.mesh.faces.length);
+    if (!objs.length) { this.status('Select a mesh object'); return; }
+    this.record('Separate parts');
+    let made = 0;
+    for (const o of objs) {
+      const parts = meshParts(o.mesh);
+      if (parts.length < 2) continue;
+      o.mesh = parts[0];
+      for (const p of parts.slice(1)) {
+        const c = new SceneObject(this.scene.uniqueName(o.name.replace(/\.\d+$/, '')), p);
+        c.position = [...o.position] as V3; c.rotation = [...o.rotation] as V3; c.scale = [...o.scale] as V3;
+        c.material = { ...o.material }; c.smooth = o.smooth;
+        c.modifiers = o.modifiers.filter((m) => m.type !== 'boolean').map((m) => ({ ...m, id: Math.random().toString(36).slice(2, 9) }));
+        this.scene.add(c, false);
+        this.scene.selected.add(c.id);
+        made++;
+      }
+    }
+    if (!made) { this.history.cancelLast(); this.status('Nothing to separate: each object is one connected part'); return; }
+    this.changed();
+    this.status(`Separated ${made} part${made === 1 ? '' : 's'} into new objects`);
+  }
+
+  /** Edit mode: boolean between the selected faces (operand) and the rest of the mesh. */
+  editBoolean(op: BoolOp) {
+    const a = this.editObj;
+    if (!a || this.armGuard()) return;
+    const m = a.mesh;
+    if (!m.selF.size || m.selF.size === m.faces.length) { this.status('Select the faces of the cutting part (e.g. a joined or duplicated shape), not all faces', 4000); return; }
+    this.record(`Boolean ${BOOL_LABEL[op]} (edit)`);
+    const cut = m.clone(), base = m.clone();
+    cut.faces = cut.faces.filter((_, i) => m.selF.has(i));
+    base.faces = base.faces.filter((_, i) => !m.selF.has(i));
+    for (const x of [cut, base]) { x.looseEdges = []; x.clearSelection(); x.changed(); x.cleanup(); }
+    const r = csgBoolean(base, cut, op);
+    r.clearSelection();
+    a.mesh = r;
+    r.changed();
+    this.changed();
+    this.status(`${BOOL_LABEL[op]}: ${r.faces.length} faces`);
   }
 
   /** Apply object transform into mesh vertices. */
@@ -1121,7 +1527,7 @@ export class App {
     this.record('Apply Modifier');
     const idx = id ? a.modifiers.findIndex((m) => m.id === id) : a.modifiers.length - 1;
     const toApply = a.modifiers.slice(0, idx + 1).filter((m) => m.enabled);
-    const res = evaluate(a.mesh, toApply);
+    const res = evaluate(a.mesh, toApply, evalContext(this.scene, a));
     a.mesh = res === a.mesh ? a.mesh : res;
     a.mesh.clearSelection();
     a.mesh.changed();
@@ -1180,9 +1586,14 @@ export class App {
   }
 
   /* ================================================================ edit-mode actions */
+  private armGuard(): boolean {
+    if (this.editObj?.armature) { this.status('Not available for armatures — use the bone tools'); return true; }
+    return false;
+  }
+
   private editOp(label: string, fn: (m: Mesh) => boolean | void): boolean {
     const a = this.editObj;
-    if (!a) return false;
+    if (!a || this.armGuard()) return false;
     this.confirmModal();
     this.record(label);
     const res = fn(a.mesh);
@@ -1194,6 +1605,7 @@ export class App {
   extrude(flavor: 'button' | 'key' = 'button') {
     const a = this.editObj;
     if (!a) return;
+    if (a.armature) return this.extrudeBone(flavor);
     const m = a.mesh;
     if (!m.selV.size) { this.status('Select something to extrude'); return; }
     this.confirmModal();
@@ -1364,9 +1776,39 @@ export class App {
     this.startParamOp('Smooth Vertices', [{ name: 'Factor', value: 0.5, min: 0, max: 1, step: 0.05, drag: 0.004 }, { name: 'Repeat', value: 1, min: 1, max: 20, step: 1, drag: 0.03, int: true }],
       (m, v) => ops.smoothVerts(m, ops.selectedVerts(m), v[0], v[1]));
   }
+  spin() {
+    const a = this.editObj;
+    if (!a) return;
+    if (!a.mesh.selE.size) { this.status('Select a profile (edges) to spin'); return; }
+    this.startParamOp('Spin', [
+      { name: 'Angle°', value: 360, min: -360, max: 360, step: 15, drag: 0.5 },
+      { name: 'Steps', value: 16, min: 1, max: 128, step: 1, drag: 0.05, int: true },
+      { name: 'Axis XYZ', value: 1, min: 0, max: 2, step: 1, drag: 0.02, int: true },
+    ], (m, v) => { if (!ops.spin(m, v[0], v[1], v[2] as 0 | 1 | 2)) this.status('Select a profile (edges) to spin'); });
+    this.selectMode = 'face'; this.emit('mode');
+  }
+  poke() {
+    const a = this.editObj;
+    if (!a || !a.mesh.selF.size) { this.status('Select faces to poke'); return; }
+    this.startParamOp('Poke Faces', [{ name: 'Offset', value: 0, min: -10, max: 10, step: 0.01, drag: 0.002 }], (m, v) => { ops.pokeFaces(m, v[0]); });
+  }
+  shrinkFatten() {
+    const a = this.editObj;
+    if (!a || !a.mesh.selV.size) { this.status('Select something first'); return; }
+    this.startParamOp('Shrink/Fatten', [{ name: 'Distance', value: 0.05, min: -10, max: 10, step: 0.01, drag: 0.002 }], (m, v) => ops.shrinkFatten(m, v[0]));
+  }
+  randomize() {
+    const a = this.editObj;
+    if (!a || !a.mesh.selV.size) { this.status('Select something first'); return; }
+    this.startParamOp('Randomize', [
+      { name: 'Amount', value: 0.02, min: 0, max: 10, step: 0.005, drag: 0.001 },
+      { name: 'Seed', value: 1, min: 0, max: 9999, step: 1, drag: 0.05, int: true },
+      { name: 'Normal only', value: 0, min: 0, max: 1, step: 1, drag: 0.02, int: true },
+    ], (m, v) => ops.randomizeVerts(m, v[0], v[1], v[2] === 1));
+  }
   duplicateElements() {
     const a = this.editObj;
-    if (!a || !a.mesh.selV.size) return;
+    if (!a || !a.mesh.selV.size || this.armGuard()) return;
     this.confirmModal();
     this.record('Duplicate');
     ops.duplicateSelection(a.mesh);
@@ -1376,6 +1818,7 @@ export class App {
   }
   separate() {
     const a = this.editObj;
+    if (this.armGuard()) return;
     if (!a || !a.mesh.selF.size) { this.status('Select faces to separate'); return; }
     this.record('Separate');
     const m = a.mesh;
@@ -1399,8 +1842,12 @@ export class App {
     this.status(`Separated into ${o.name}`);
   }
 
-  selectAll() { const a = this.editObj; if (a) { const m = a.mesh; if (m.selV.size === m.verts.length && m.verts.length) m.clearSelection(); else m.selectAll(this.selectMode); this.changed(); } else if (this.mode === 'object') { if (this.scene.selected.size === this.scene.objects.length) this.scene.selected.clear(); else this.scene.objects.forEach((o) => this.scene.selected.add(o.id)); this.changed(); } }
-  selectNone() { const a = this.editObj; if (a) { a.mesh.clearSelection(); this.changed(); } else { this.scene.selected.clear(); this.changed(); } }
+  selectAll() {
+    if (this.mode === 'pose' && this.armObj) { const arm = this.armObj.armature!; arm.selected = arm.selected.length === arm.bones.length ? [] : arm.bones.map((_, i) => i); arm.active = arm.selected.includes(arm.active) ? arm.active : arm.selected[0] ?? -1; this.changed(); return; }
+    const a = this.editObj; if (a) { const m = a.mesh; if (m.selV.size === m.verts.length && m.verts.length) m.clearSelection(); else m.selectAll(this.selectMode); this.changed(); } else if (this.mode === 'object') { if (this.scene.selected.size === this.scene.objects.length) this.scene.selected.clear(); else this.scene.objects.forEach((o) => this.scene.selected.add(o.id)); this.changed(); } }
+  selectNone() {
+    if (this.mode === 'pose' && this.armObj) { this.armObj.armature!.selected = []; this.changed(); return; }
+    const a = this.editObj; if (a) { a.mesh.clearSelection(); this.changed(); } else { this.scene.selected.clear(); this.changed(); } }
   selectInvert() { const a = this.editObj; if (a) { ops.invertSelection(a.mesh, this.selectMode); this.changed(); } }
   selectLinked() { const a = this.editObj; if (a) { ops.selectLinked(a.mesh, this.selectMode); this.changed(); } }
   selectGrow() { const a = this.editObj; if (a) { ops.growSelection(a.mesh); this.changed(); } }
@@ -1429,15 +1876,762 @@ export class App {
     this.emit('mode');
     this.changed();
   }
-  markSeam(on: boolean) { this.editOp(on ? 'Mark Seam' : 'Clear Seam', (m) => { if (!m.selE.size) { this.status('Select edges'); return false; } ops.markSeams(m, on); }); }
+  markSeam(on: boolean) {
+    let touched: number[] = [];
+    const ok = this.editOp(on ? 'Mark Seam' : 'Clear Seam', (m) => {
+      if (!m.selE.size) { this.status('Select edges'); return false; }
+      touched = [...new Set([...m.selE].flatMap((k) => m.edge(k)?.faces ?? []))];
+      ops.markSeams(m, on);
+    });
+    if (ok && this.settings.liveUnwrap && touched.length) {
+      const m = this.editObj!.mesh;
+      const r = uvOps.liveUnwrap(m, uvOps.chartsOf(m, touched));
+      this.changed();
+      if (r.solved) this.status(`Live unwrap: ${r.solved} island${r.solved > 1 ? 's' : ''} updated${r.skipped ? ` · ${r.skipped} skipped (closed or not unwrapped yet)` : ''}`);
+      else if (r.skipped) this.status('Live unwrap: nothing to update — the part is closed or has no UVs yet (Unwrap once first)', 4000);
+    }
+  }
+
+  setLiveUnwrap(on: boolean) { this.settings.liveUnwrap = on; this.emit('mode'); this.uvRedraw(); this.status(on ? 'Live unwrap on: moving pins or changing seams re-solves the islands' : 'Live unwrap off'); }
   snapCenterX() { this.editOp('Snap to X=0', (m) => ops.snapToCenterX(m)); }
+
+  /* ================================================================ rigging */
+  addArmature() {
+    this.confirmModal();
+    if (this.mode !== 'object') this.setMode('object');
+    this.record('Add Armature');
+    const { mesh, arm } = rig.singleBoneArmature();
+    const o = new SceneObject(this.scene.uniqueName('Armature'), mesh);
+    o.armature = arm;
+    const t = this.vp.cam.target;
+    o.position = [round(t.x), round(t.y), round(t.z)];
+    this.scene.add(o);
+    this.changed();
+    this.status('Added armature · Edit mode: select a joint and extrude (E) to grow bones');
+  }
+
+  private armEditOp(label: string, fn: (m: Mesh, arm: rig.Armature, o: SceneObject) => boolean | void): boolean {
+    const o = this.editObj;
+    if (!o?.armature) return false;
+    this.confirmModal();
+    this.record(label);
+    const res = fn(o.mesh, o.armature, o);
+    if (res === false) { this.history.cancelLast(); this.changed(); return false; }
+    this.changed();
+    return true;
+  }
+
+  /** Grow a new bone from every selected joint, then move the new tips. */
+  extrudeBone(flavor: 'button' | 'key' = 'button') {
+    const o = this.editObj;
+    if (!o?.armature) return;
+    const m = o.mesh, arm = o.armature;
+    if (!m.selV.size) { this.status('Select a joint to extrude from'); return; }
+    this.confirmModal();
+    this.record('Extrude Bone');
+    const tips: number[] = [];
+    for (const j of [...m.selV]) {
+      const pb = arm.bones.findIndex((b) => b.tail === j);
+      const hb = pb < 0 ? arm.bones.findIndex((b) => b.head === j) : -1;
+      const parent = pb >= 0 ? pb : hb >= 0 ? arm.bones[hb].parent : -1;
+      const nv = m.addVert(m.verts[j]);
+      const base = pb >= 0 ? arm.bones[pb].name.replace(/\.\d{3}(?=([._][LR])?$)/, '') : 'Bone';
+      arm.bones.push({ name: rig.uniqueBoneName(arm, base), parent, head: j, tail: nv, roll: 0, deform: true, pose: rig.identityPose() });
+      tips.push(nv);
+    }
+    rig.syncJointMesh(m, arm);
+    m.selV = new Set(tips.map((_, i) => m.verts.length - tips.length + i));
+    m.flush('vert');
+    this.changed();
+    this.startTransform('move', flavor, null, null, { skipRecord: true, label: 'Extrude bone', onCancel: () => this.revertLast() });
+  }
+
+  /** A new, unparented bone at the view centre. */
+  addBone() {
+    this.armEditOp('Add Bone', (m, arm, o) => {
+      const t = this.vp.cam.target.clone().applyMatrix4(this.vp.objectMatrix(o).invert());
+      const len = arm.bones.length ? arm.bones.reduce((a, b) => a + rig.boneLength(m, b), 0) / arm.bones.length : 1;
+      const h = m.addVert([t.x, t.y, t.z]);
+      const tl = m.addVert([t.x, t.y + (len || 1), t.z]);
+      arm.bones.push({ name: rig.uniqueBoneName(arm, 'Bone'), parent: -1, head: h, tail: tl, roll: 0, deform: true, pose: rig.identityPose() });
+      m.clearSelection();
+      m.selV.add(h); m.selV.add(tl);
+      rig.syncJointMesh(m, arm);
+    });
+  }
+
+  /** Bones with both joints selected, or (single joints) the bones ending there. */
+  private editBoneSelection(m: Mesh, arm: rig.Armature): number[] {
+    const full = rig.selectedEditBones(m, arm);
+    if (full.length) return full;
+    return arm.bones.map((b, i) => (m.selV.has(b.tail) ? i : -1)).filter((i) => i >= 0);
+  }
+
+  deleteBonesOp() {
+    this.armEditOp('Delete Bones', (m, arm) => {
+      const del = this.editBoneSelection(m, arm);
+      if (!del.length) { this.status('Select bones to delete'); return false; }
+      rig.deleteBones(m, arm, new Set(del));
+      m.clearSelection();
+      this.status(`Deleted ${del.length} bone${del.length > 1 ? 's' : ''}`);
+    });
+  }
+
+  subdivideBones(cuts = 1) {
+    this.armEditOp('Subdivide Bones', (m, arm) => {
+      const sel = this.editBoneSelection(m, arm);
+      if (!sel.length) { this.status('Select bones to subdivide'); return false; }
+      for (const i of sel) {
+        let cur = i;
+        const b0 = arm.bones[i];
+        const h = m.verts[b0.head], t = m.verts[b0.tail], tail = b0.tail;
+        const children = arm.bones.map((b, k) => (b.parent === i ? k : -1)).filter((k) => k >= 0);
+        for (let c = 1; c <= cuts; c++) {
+          const f = c / (cuts + 1);
+          const mid = m.addVert([h[0] + (t[0] - h[0]) * f, h[1] + (t[1] - h[1]) * f, h[2] + (t[2] - h[2]) * f]);
+          arm.bones[cur].tail = mid;
+          arm.bones.push({ name: rig.uniqueBoneName(arm, b0.name.replace(/\.\d{3}(?=([._][LR])?$)/, '')), parent: cur, head: mid, tail, roll: b0.roll, deform: b0.deform, pose: rig.identityPose() });
+          cur = arm.bones.length - 1;
+          m.selV.add(mid);
+        }
+        for (const k of children) arm.bones[k].parent = cur;
+      }
+      rig.syncJointMesh(m, arm);
+    });
+  }
+
+  /** Mirror bones on +X to −X (Name.L → Name.R), creating or updating partners. */
+  symmetrizeBones() {
+    this.armEditOp('Symmetrize', (m, arm) => {
+      const eps = 1e-4;
+      const ends = (b: rig.Bone) => [m.verts[b.head][0], m.verts[b.tail][0]];
+      const src = rig.boneOrder(arm).filter((i) => { const [a, c] = ends(arm.bones[i]); return a >= -eps && c >= -eps && (a > eps || c > eps); });
+      if (!src.length) { this.status('No bones on the +X side'); return false; }
+      const jointMap = new Map<number, number>();
+      const mirrorJoint = (j: number) => {
+        const p = m.verts[j];
+        if (Math.abs(p[0]) <= eps) return j;
+        let k = jointMap.get(j);
+        if (k !== undefined) return k;
+        k = m.verts.findIndex((q) => Math.hypot(q[0] + p[0], q[1] - p[1], q[2] - p[2]) < eps);
+        if (k < 0) k = m.addVert([-p[0], p[1], p[2]]);
+        jointMap.set(j, k);
+        return k;
+      };
+      let made = 0;
+      for (const i of src) {
+        const b = arm.bones[i];
+        if (rig.flipName(b.name) === b.name) b.name = rig.uniqueBoneName(arm, `${b.name}.L`);
+        const mname = rig.flipName(b.name);
+        const ph = mirrorJoint(b.head), pt = mirrorJoint(b.tail);
+        let pi = arm.bones.findIndex((x) => x.name === mname);
+        const parentName = b.parent >= 0 ? arm.bones[b.parent].name : null;
+        const mp = parentName === null ? -1 : Math.max(arm.bones.findIndex((x) => x.name === rig.flipName(parentName)), -1);
+        if (pi < 0) { arm.bones.push({ name: mname, parent: mp, head: ph, tail: pt, roll: -b.roll, deform: b.deform, pose: rig.identityPose() }); made++; }
+        else {
+          const mb = arm.bones[pi];
+          m.verts[mb.head] = [-m.verts[b.head][0], m.verts[b.head][1], m.verts[b.head][2]];
+          m.verts[mb.tail] = [-m.verts[b.tail][0], m.verts[b.tail][1], m.verts[b.tail][2]];
+          mb.parent = mp; mb.roll = -b.roll;
+          pi = -1;
+        }
+      }
+      // mirror IK settings onto the partners
+      for (const i of src) {
+        const b = arm.bones[i];
+        if (!b.ik) continue;
+        const pi = arm.bones.findIndex((x) => x.name === rig.flipName(b.name));
+        const mirrorIdx = (k: number) => (k < 0 ? -1 : Math.max(-1, arm.bones.findIndex((x) => x.name === rig.flipName(arm.bones[k].name))));
+        if (pi >= 0 && pi !== i) arm.bones[pi].ik = { ...b.ik, target: mirrorIdx(b.ik.target), pole: mirrorIdx(b.ik.pole), poleAngle: -b.ik.poleAngle };
+      }
+      rig.syncJointMesh(m, arm);
+      this.status(made ? `Mirrored ${made} bone${made > 1 ? 's' : ''} to −X` : 'Updated mirrored bones');
+    });
+  }
+
+  /** Rename a bone and the matching vertex groups of every mesh it deforms. */
+  renameBone(o: SceneObject, i: number, name: string) {
+    const arm = o.armature!;
+    const old = arm.bones[i]?.name;
+    name = name.trim();
+    if (!old || !name || name === old) return;
+    this.record('Rename Bone');
+    if (arm.bones.some((b, k) => k !== i && b.name === name)) name = rig.uniqueBoneName(arm, name);
+    arm.bones[i].name = name;
+    rig.renameTracks(arm, old, name);
+    for (const ob of this.scene.objects) {
+      if (!ob.modifiers.some((md) => md.type === 'armature' && md.target === o.id)) continue;
+      const g = ob.mesh.groups.indexOf(old);
+      if (g >= 0) { ob.mesh.groups[g] = name; ob.mesh.weightsChanged(); }
+    }
+    if (this.weightGroup === old) this.weightGroup = name;
+    this.changed();
+  }
+
+  setBoneParent(o: SceneObject, i: number, parent: number) {
+    const arm = o.armature!;
+    if (parent === i || (parent >= 0 && rig.isAncestor(arm, i, parent))) { this.status('That would make a loop'); return; }
+    this.record('Set Parent');
+    arm.bones[i].parent = parent;
+    this.changed();
+  }
+
+  setBoneProp(o: SceneObject, i: number, label: string, f: (b: rig.Bone) => void) {
+    this.record(label);
+    f(o.armature!.bones[i]);
+    o.mesh.touch();
+    this.changed();
+  }
+
+  /** Pose mode: select the bone under the pointer. */
+  private selectBoneAt(x: number, y: number, p: PInfo, op: SelOp) {
+    const o = this.armObj;
+    if (!o) return;
+    const arm = o.armature!;
+    const b = this.vp.pickBone(o, x, y, this.pickRadius(p));
+    if (b < 0) { if (op === 'set') { arm.selected = []; } this.changed(); return; }
+    if (op === 'set') arm.selected = [b];
+    else if (op === 'add') arm.selected = arm.selected.includes(b) && arm.active === b ? arm.selected.filter((x) => x !== b) : [...new Set([...arm.selected, b])];
+    else arm.selected = arm.selected.filter((x) => x !== b);
+    arm.active = arm.selected.includes(b) ? b : arm.selected[0] ?? -1;
+    this.changed();
+  }
+
+  /** Make a bone the selected / active one (bone list in the panel). */
+  pickBoneFromList(o: SceneObject, i: number) {
+    const arm = o.armature!;
+    arm.active = i;
+    if (this.mode === 'pose') arm.selected = [i];
+    if (this.mode === 'edit' && this.editObj === o) { const b = arm.bones[i]; o.mesh.clearSelection(); o.mesh.selV.add(b.head); o.mesh.selV.add(b.tail); o.mesh.flush('vert'); }
+    this.changed();
+  }
+
+  /** Reset the pose of the selected bones (or all) to rest. */
+  clearPose(all = false) {
+    const o = this.armObj;
+    if (!o) return;
+    const arm = o.armature!;
+    const ids = all || !arm.selected.length ? arm.bones.map((_, i) => i) : arm.selected;
+    this.record(all ? 'Clear Pose' : 'Clear Bone Pose');
+    for (const i of ids) arm.bones[i].pose = rig.identityPose();
+    o.mesh.touch();
+    this.changed();
+  }
+
+  /** Armature objects in the scene, the selected / active one first. */
+  armatures(): SceneObject[] {
+    const all = this.scene.objects.filter((o) => o.armature);
+    return all.sort((a, b) => (this.scene.selected.has(b.id) ? 1 : 0) - (this.scene.selected.has(a.id) ? 1 : 0));
+  }
+
+  /** The armature a mesh is bound to (its first enabled Armature modifier). */
+  armatureOf(o: SceneObject | null): SceneObject | null {
+    const md = o?.modifiers.find((m) => m.type === 'armature' && m.target);
+    const a = md ? this.scene.byId(md.target!) : null;
+    return a?.armature ? a : null;
+  }
+
+  /**
+   * Bind the selected meshes to an armature (the selected one, else the only
+   * one) with an Armature modifier; optionally compute automatic weights.
+   */
+  bindToArmature(weights: boolean, armId?: string) {
+    this.confirmModal();
+    const armObj = armId ? this.scene.byId(armId) : this.selectedObjects().find((o) => o.armature) ?? (this.armatures().length === 1 ? this.armatures()[0] : null);
+    if (!armObj?.armature) { this.status(this.armatures().length ? 'Select the armature too (or pick one from the Rig menu)' : 'Add an armature first'); return; }
+    const meshes = this.selectedObjects().filter((o) => !o.armature && o.mesh.verts.length);
+    if (!meshes.length) { this.status('Select the mesh to bind'); return; }
+    if (!armObj.armature.bones.some((b) => b.deform)) { this.status('The armature has no deform bones'); return; }
+    this.record(weights ? 'Bind (automatic weights)' : 'Bind to armature');
+    for (const o of meshes) {
+      o.modifiers = o.modifiers.filter((m) => m.type !== 'armature');
+      const md = newModifier('armature');
+      md.target = armObj.id;
+      o.modifiers.unshift(md);
+      if (weights) autoWeights(o.mesh, armObj.mesh, armObj.armature, meshToArmature(o, armObj));
+      else for (const b of armObj.armature.bones) if (b.deform) o.mesh.groupIndex(b.name, true);
+    }
+    this.changed();
+    this.status(`Bound ${meshes.length} mesh${meshes.length > 1 ? 'es' : ''} to ${armObj.name}${weights ? ' with automatic weights' : ' · paint weights in Weight mode'}`, 4000);
+  }
+
+  unbind() {
+    const meshes = this.selectedObjects().filter((o) => o.modifiers.some((m) => m.type === 'armature'));
+    if (!meshes.length) { this.status('Selected meshes aren\'t bound'); return; }
+    this.record('Unbind');
+    for (const o of meshes) o.modifiers = o.modifiers.filter((m) => m.type !== 'armature');
+    this.changed();
+  }
+
+  setBoneIK(o: SceneObject, i: number, patch: Partial<rig.IKConstraint> | null) {
+    const arm = o.armature!;
+    const b = arm.bones[i];
+    this.record(patch ? 'IK constraint' : 'Remove IK');
+    if (!patch) delete b.ik;
+    else {
+      b.ik = { enabled: true, target: -1, chain: 2, pole: -1, poleAngle: 0, ...(b.ik ?? {}), ...patch };
+      if (b.ik.target >= 0 && !rig.validIK(arm, i)) this.status('That target is moved by the chain itself — use an unparented control bone');
+    }
+    o.mesh.touch();
+    this.changed();
+  }
+
+  /** Make an unparented, non-deforming control bone at the selected bone's tip and use it as its IK target. */
+  addIKTarget(o: SceneObject, i: number) {
+    const arm = o.armature!, m = o.mesh;
+    const b = arm.bones[i];
+    this.record('Add IK target');
+    const ev = rig.evalArmature(m, arm);
+    const tip = new THREE.Vector3(0, rig.boneLength(m, b), 0).applyMatrix4(ev.posed[i]);
+    const len = Math.max(0.05, rig.boneLength(m, b) * 0.4);
+    const h = m.addVert([tip.x, tip.y, tip.z]);
+    const t = m.addVert([tip.x, tip.y, tip.z + len]);
+    const base = b.name.replace(/([._][LR])$/, '');
+    const side = b.name.match(/([._][LR])$/)?.[1] ?? '';
+    arm.bones.push({ name: rig.uniqueBoneName(arm, `IK_${base}${side}`), parent: -1, head: h, tail: t, roll: 0, deform: false, pose: rig.identityPose() });
+    rig.syncJointMesh(m, arm);
+    b.ik = { enabled: true, target: arm.bones.length - 1, chain: b.ik?.chain ?? 2, pole: b.ik?.pole ?? -1, poleAngle: b.ik?.poleAngle ?? 0 };
+    this.changed();
+    this.status('Added an IK target bone — move it in Pose mode');
+  }
+
+  /* ================================================================ rig templates */
+  /**
+   * Add a premade rig. With meshes selected (and `fit`), the skeleton is fitted
+   * to their combined shape, placed at their feet, optionally given controls
+   * and bound with automatic weights: a one-step auto-rig.
+   */
+  addRigTemplate(id: rigT.TemplateId, opts: rigT.TemplateOptions & { fit?: boolean; controls?: boolean; bind?: boolean } = {}) {
+    this.confirmModal();
+    if (this.mode !== 'object') this.setMode('object');
+    const meshes = opts.fit === false ? [] : this.selectedObjects().filter((o) => !o.armature && o.mesh.verts.length);
+    // world-space points of the meshes (subsampled for very dense meshes)
+    const world: V3[] = [];
+    for (const o of meshes) {
+      const M = this.vp.objectMatrix(o);
+      const step = Math.max(1, Math.floor(o.mesh.verts.length / 20000));
+      const v = new THREE.Vector3();
+      for (let i = 0; i < o.mesh.verts.length; i += step) { v.set(...o.mesh.verts[i]).applyMatrix4(M); world.push([v.x, v.y, v.z]); }
+    }
+    const t = rigT.RIG_TEMPLATES.find((x) => x.id === id)!;
+    this.record(`Add ${t.label} rig`);
+    let origin: V3;
+    if (world.length) {
+      const b = rigT.pointsBounds(world);
+      origin = [(b.min[0] + b.max[0]) / 2, b.min[1], (b.min[2] + b.max[2]) / 2];
+    } else {
+      const c = this.vp.cam.target;
+      origin = [round(c.x), round(c.y), round(c.z)];
+    }
+    const local = world.map((p) => [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]] as V3);
+    const { mesh, arm } = rigT.buildArmature(rigT.templateBones(id, opts, local), id);
+    const o = new SceneObject(this.scene.uniqueName(`${t.label.split(' ')[0]}Rig`), mesh);
+    o.armature = arm;
+    o.position = origin;
+    const gen = opts.controls !== false ? rigT.generateControls(mesh, arm) : 0;
+    this.scene.add(o);
+    let bound = 0;
+    if (opts.bind !== false && meshes.length) {
+      for (const m of meshes) {
+        m.modifiers = m.modifiers.filter((x) => x.type !== 'armature');
+        const md = newModifier('armature');
+        md.target = o.id;
+        m.modifiers.unshift(md);
+        autoWeights(m.mesh, o.mesh, arm, meshToArmature(m, o));
+        bound++;
+      }
+    }
+    this.scene.selected = new Set([o.id]);
+    this.scene.activeId = o.id;
+    this.changed();
+    const parts = [`${t.label} rig: ${arm.bones.length} bones`];
+    if (gen) parts.push(`${gen} IK limb${gen > 1 ? 's' : ''}`);
+    if (bound) parts.push(`bound ${bound} mesh${bound > 1 ? 'es' : ''}`);
+    else if (!meshes.length) parts.push('select a mesh first to fit and bind automatically');
+    this.status(parts.join(' · '), 5000);
+  }
+
+  /** Rigify-style generate: root, IK controls and poles for limbs tagged arm / leg. */
+  generateRigControls() {
+    const o = this.armObj;
+    if (!o) { this.status('Select an armature'); return; }
+    if (this.mode === 'edit') this.setMode('object');
+    this.record('Generate controls');
+    const n = rigT.generateControls(o.mesh, o.armature!);
+    o.mesh.touch();
+    this.changed();
+    this.status(n ? `Generated controls for ${n} limb${n > 1 ? 's' : ''} · Pose mode: move the IK controls` : 'Added a root control · tag limb bones as Arm / Leg (Bones panel) to get IK controls', 5000);
+  }
+
+  removeRigControls() {
+    const o = this.armObj;
+    if (!o || !o.armature!.bones.some((b) => b.gen)) { this.status('No generated controls'); return; }
+    this.record('Remove controls');
+    rigT.removeControls(o.mesh, o.armature!);
+    this.changed();
+  }
+
+  limbs(): rigT.Limb[] { const o = this.armObj; return o ? rigT.findLimbs(o.armature!) : []; }
+
+  /** IK / FK switch with snapping; with auto-key, keys the affected bones. */
+  setLimbIK(limb: rigT.Limb, on: boolean) {
+    const o = this.armObj;
+    if (!o) return;
+    this.confirmModal();
+    this.record(on ? 'Switch to IK' : 'Switch to FK');
+    rigT.setLimbIK(o.mesh, o.armature!, limb, on);
+    if (this.autoKey) this.keyBones(o, [limb.upper, limb.lower, limb.end, limb.target, limb.pole].filter((i) => i >= 0));
+    o.mesh.touch();
+    this.changed();
+  }
+
+  setBoneRigType(o: SceneObject, i: number, t: rig.RigType | null) {
+    this.setBoneProp(o, i, 'Rig type', (b) => { if (t) b.rigType = t; else delete b.rigType; });
+  }
+
+  setMirrorPose(on: boolean) {
+    const o = this.armObj;
+    if (!o) return;
+    o.armature!.mirrorPose = on;
+    this.emit('mode');
+    this.status(on ? 'Mirror posing on: posing a .L bone poses its .R partner' : 'Mirror posing off');
+  }
+
+  /** Select the .L/.R partners of the selected bones (adds them with `extend`). */
+  selectMirrorBones(extend = false) {
+    const o = this.armObj;
+    if (!o) return;
+    const arm = o.armature!;
+    const m = arm.selected.map((i) => rig.mirrorBone(arm, i)).filter((i) => i >= 0);
+    arm.selected = extend ? [...new Set([...arm.selected, ...m])] : [...new Set(m)];
+    arm.active = rig.mirrorBone(arm, arm.active) >= 0 ? rig.mirrorBone(arm, arm.active) : arm.selected[0] ?? -1;
+    this.changed();
+  }
+
+  private poseClipboard: Map<string, rig.PoseXf> | null = null;
+
+  copyPose() {
+    const o = this.armObj;
+    if (!o) return;
+    const arm = o.armature!;
+    const ids = arm.selected.length ? arm.selected : arm.bones.map((_, i) => i);
+    this.poseClipboard = new Map(ids.map((i) => [arm.bones[i].name, rig.clonePose(arm.bones[i].pose)]));
+    this.status(`Copied the pose of ${ids.length} bone${ids.length > 1 ? 's' : ''}`);
+    this.emit('mode');
+  }
+
+  /** Paste onto bones of the same name; flipped pastes onto the mirrored partners. */
+  pastePose(flipped = false) {
+    const o = this.armObj;
+    if (!o || !this.poseClipboard) { this.status('Copy a pose first'); return; }
+    const arm = o.armature!;
+    this.confirmModal();
+    this.record(flipped ? 'Paste Flipped Pose' : 'Paste Pose');
+    const touched: number[] = [];
+    for (const [name, pose] of this.poseClipboard) {
+      const target = flipped ? rig.flipName(name) : name;
+      const i = arm.bones.findIndex((b) => b.name === target);
+      if (i < 0) continue;
+      arm.bones[i].pose = flipped ? rig.flipPose(pose) : rig.clonePose(pose);
+      touched.push(i);
+    }
+    if (this.autoKey && touched.length) this.keyBones(o, touched);
+    o.mesh.touch();
+    this.changed();
+    this.status(`Pasted ${touched.length} bone${touched.length === 1 ? '' : 's'}${flipped ? ' (flipped)' : ''}`);
+  }
+
+  /** Make a ready-made action (walk, idle…) and play it. */
+  applyAnimPreset(id: PresetId) {
+    const o = this.animArm;
+    if (!o) { this.status('Select an armature'); return; }
+    if (this.playing) this.togglePlay();
+    this.confirmModal();
+    this.record('Add animation preset');
+    const arm = o.armature!;
+    for (const b of arm.bones) b.pose = rig.identityPose();
+    const act = makePreset(o.mesh, arm, id);
+    const names = new Set(arm.actions.map((a) => a.name));
+    let name = act.name;
+    for (let k = 2; names.has(name); k++) name = `${act.name} ${k}`;
+    act.name = name;
+    arm.actions.push(act);
+    arm.activeAction = arm.actions.length - 1;
+    this.setFrame(act.start);
+    this.changed();
+    this.status(`${name}: ${act.end - act.start} frames · tweak any bone and key it (I) to make it yours`, 5000);
+    this.togglePlay();
+  }
+
+  /** Key every bone of the rig at the current frame. */
+  keyWholeRig() {
+    const o = this.animArm;
+    if (!o) return;
+    this.confirmModal();
+    this.record('Key whole rig');
+    this.keyBones(o, o.armature!.bones.map((_, i) => i));
+    this.changed();
+    this.status(`Keyed all bones at frame ${Math.round(this.frame)}`);
+  }
+
+  /* ================================================================ animation */
+  /** Armature the timeline drives: the active armature, or the one the active mesh is bound to. */
+  get animArm(): SceneObject | null { return this.armObj ?? this.armatureOf(this.active); }
+  get action(): rig.Action | null { const a = this.animArm?.armature; return a && a.activeAction >= 0 ? a.actions[a.activeAction] ?? null : null; }
+
+  /** Jump to a frame: every armature takes its active action's pose. */
+  setFrame(f: number, notify = true) {
+    this.frame = Math.round(f * 1000) / 1000;
+    for (const o of this.scene.objects) {
+      const arm = o.armature;
+      const act = arm && arm.activeAction >= 0 ? arm.actions[arm.activeAction] : null;
+      if (!arm || !act) continue;
+      rig.applyAction(arm, act, this.frame);
+      o.mesh.touch();
+    }
+    this.redraw();
+    if (notify) this.emit('frame');
+  }
+
+  togglePlay() {
+    if (this.playing) { this.playing = false; this.setFrame(Math.round(this.frame)); this.emit('frame'); return; }
+    this.confirmModal();
+    const act = this.action;
+    if (!act) { this.status('Make a keyframe first'); return; }
+    this.playing = true;
+    this.playStart = performance.now();
+    this.playFrom = this.frame < act.start || this.frame >= act.end ? act.start : this.frame;
+    const tick = () => {
+      if (!this.playing) return;
+      const a = this.action;
+      if (!a) { this.playing = false; this.emit('frame'); return; }
+      const span = Math.max(1, a.end - a.start);
+      const f = this.playFrom + ((performance.now() - this.playStart) / 1000) * a.fps;
+      this.setFrame(a.start + ((f - a.start) % span + span) % span, false);
+      this.emit('frame');
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+    this.emit('frame');
+  }
+
+  /** Create the active armature's first action on demand. */
+  private ensureAction(o: SceneObject): rig.Action {
+    const arm = o.armature!;
+    if (arm.activeAction < 0 || !arm.actions[arm.activeAction]) {
+      if (!arm.actions.length) arm.actions.push(rig.newAction('Action'));
+      arm.activeAction = 0;
+    }
+    return arm.actions[arm.activeAction];
+  }
+
+  private keyBones(o: SceneObject, bones: number[]) {
+    const act = this.ensureAction(o);
+    rig.insertKeys(o.armature!, act, bones, Math.round(this.frame));
+    if (this.frame > act.end) act.end = Math.round(this.frame);
+    this.emit('frame');
+  }
+
+  /** Key the selected bones (all bones when none are selected) at the current frame. */
+  insertKey() {
+    const o = this.animArm;
+    if (!o) { this.status('Select an armature'); return; }
+    this.confirmModal();
+    const arm = o.armature!;
+    const bones = this.mode === 'pose' && arm.selected.length ? arm.selected : arm.bones.map((_, i) => i);
+    this.record('Insert Keyframe');
+    this.keyBones(o, bones);
+    this.changed();
+    this.status(`Keyed ${bones.length} bone${bones.length > 1 ? 's' : ''} at frame ${Math.round(this.frame)}`);
+  }
+
+  deleteKey() {
+    const o = this.animArm, act = this.action;
+    if (!o || !act) return;
+    const arm = o.armature!;
+    const bones = this.mode === 'pose' && arm.selected.length ? arm.selected : arm.bones.map((_, i) => i);
+    this.record('Delete Keyframe');
+    const n = rig.deleteKeys(arm, act, bones, Math.round(this.frame));
+    if (!n) { this.history.cancelLast(); this.status('No keys on this frame'); return; }
+    this.setFrame(this.frame);
+    this.changed();
+  }
+
+  /** Interpolation of the keys at the current frame (selected bones, or all). */
+  setKeyInterp(interp: rig.Interp) {
+    const o = this.animArm, act = this.action;
+    if (!o || !act) return;
+    const arm = o.armature!;
+    const bones = this.mode === 'pose' && arm.selected.length ? arm.selected : arm.bones.map((_, i) => i);
+    this.record('Key interpolation');
+    let n = 0;
+    for (const i of bones) for (const k of act.tracks[arm.bones[i].name] ?? []) if (Math.abs(k.frame - Math.round(this.frame)) < 1e-6) { k.interp = interp; n++; }
+    if (!n) { this.history.cancelLast(); this.status('No keys on this frame'); return; }
+    this.setFrame(this.frame);
+    this.changed();
+  }
+
+  /** Key frames shown on the timeline (selected bones in pose mode, else all). */
+  timelineKeys(): number[] {
+    const o = this.animArm, act = this.action;
+    if (!o || !act) return [];
+    const arm = o.armature!;
+    return rig.keyFrames(arm, act, this.mode === 'pose' && arm.selected.length ? arm.selected : undefined);
+  }
+
+  jumpKey(dir: 1 | -1) {
+    const ks = this.timelineKeys();
+    const f = Math.round(this.frame);
+    const k = dir > 0 ? ks.find((x) => x > f) : [...ks].reverse().find((x) => x < f);
+    if (k !== undefined) this.setFrame(k);
+  }
+
+  private actionOp(label: string, fn: (arm: rig.Armature, o: SceneObject) => boolean | void) {
+    const o = this.animArm;
+    if (!o) { this.status('Select an armature'); return; }
+    this.confirmModal();
+    this.record(label);
+    if (fn(o.armature!, o) === false) { this.history.cancelLast(); return; }
+    this.setFrame(this.frame);
+    this.changed();
+  }
+
+  newAction(copy = false) {
+    this.actionOp(copy ? 'Duplicate Action' : 'New Action', (arm) => {
+      const cur = arm.actions[arm.activeAction];
+      const names = new Set(arm.actions.map((a) => a.name));
+      let name = copy && cur ? `${cur.name}.copy` : 'Action';
+      for (let i = 1; names.has(name); i++) name = `${copy && cur ? cur.name : 'Action'}.${String(i).padStart(3, '0')}`;
+      const act = copy && cur ? { ...rig.cloneAction(cur), name } : rig.newAction(name);
+      if (!copy) for (const b of arm.bones) b.pose = rig.identityPose();
+      arm.actions.push(act);
+      arm.activeAction = arm.actions.length - 1;
+    });
+  }
+
+  setActiveAction(i: number) {
+    this.actionOp('Switch Action', (arm) => {
+      if (!arm.actions[i]) return false;
+      arm.activeAction = i;
+      for (const b of arm.bones) b.pose = rig.identityPose();
+    });
+  }
+
+  renameAction(name: string) {
+    name = name.trim();
+    this.actionOp('Rename Action', (arm) => {
+      const a = arm.actions[arm.activeAction];
+      if (!a || !name || arm.actions.some((x) => x !== a && x.name === name)) return false;
+      a.name = name;
+    });
+  }
+
+  deleteAction() {
+    this.actionOp('Delete Action', (arm) => {
+      if (arm.activeAction < 0) return false;
+      arm.actions.splice(arm.activeAction, 1);
+      arm.activeAction = arm.actions.length ? Math.min(arm.activeAction, arm.actions.length - 1) : -1;
+      for (const b of arm.bones) b.pose = rig.identityPose();
+    });
+  }
+
+  setActionRange(start: number, end: number, fps?: number) {
+    this.actionOp('Frame range', (arm, o) => {
+      const a = arm.actions[arm.activeAction] ?? this.ensureAction(o);
+      a.start = Math.round(Math.min(start, end));
+      a.end = Math.max(a.start + 1, Math.round(Math.max(start, end)));
+      if (fps && fps > 0) a.fps = Math.min(240, fps);
+    });
+  }
+
+  /* ================================================================ weights */
+  /** Group names to paint: the bound armature's deform bones, then any other existing groups. */
+  weightGroups(o: SceneObject | null = this.active): string[] {
+    if (!o) return [];
+    const arm = this.armatureOf(o);
+    const names = arm ? arm.armature!.bones.filter((b) => b.deform).map((b) => b.name) : [];
+    for (const g of o.mesh.groups) if (!names.includes(g)) names.push(g);
+    return names;
+  }
+
+  ensureWeightGroup(): string | null {
+    const names = this.weightGroups();
+    if (!this.weightGroup || !names.includes(this.weightGroup)) this.weightGroup = names[0] ?? null;
+    this.vp.weightGroup = this.weightGroup;
+    return this.weightGroup;
+  }
+
+  setWeightGroup(name: string) {
+    this.weightGroup = name;
+    this.vp.weightGroup = name;
+    this.emit('mode');
+    this.redraw();
+  }
+
+  private weightOp(label: string, fn: (o: SceneObject) => boolean | void) {
+    const o = this.active;
+    if (!o || o.armature) return;
+    this.confirmModal();
+    this.record(label);
+    if (fn(o) === false) { this.history.cancelLast(); return; }
+    o.mesh.weightsChanged();
+    this.changed();
+  }
+
+  autoWeightsActive() {
+    this.weightOp('Automatic Weights', (o) => {
+      const a = this.armatureOf(o);
+      if (!a) { this.status('Bind the mesh to an armature first'); return false; }
+      autoWeights(o.mesh, a.mesh, a.armature!, meshToArmature(o, a));
+      this.status('Automatic weights computed');
+    });
+  }
+
+  /** Give the Edit-mode vertex selection a weight in the active group. */
+  assignSelection(weight = 1) {
+    this.weightOp(weight > 0 ? 'Assign Weights' : 'Remove Weights', (o) => {
+      const g = this.ensureWeightGroup();
+      const m = o.mesh;
+      if (!g) { this.status('No vertex group'); return false; }
+      if (!m.selV.size) { this.status('Select vertices in Edit mode first'); return false; }
+      const gi = m.groupIndex(g, true);
+      for (const v of m.selV) m.setWeight(v, gi, weight);
+      this.status(`${weight > 0 ? 'Assigned' : 'Removed'} ${m.selV.size} vertices ${weight > 0 ? 'to' : 'from'} ${g}`);
+    });
+  }
+
+  /** Limit every vertex to 4 influences that sum to 1 (what the exported skin uses). */
+  normalizeWeights() {
+    this.weightOp('Normalize Weights', (o) => {
+      const m = o.mesh;
+      if (!m.groups.length) return false;
+      for (let v = 0; v < m.verts.length; v++) m.vw[v] = topInfluences(m.weightsOf(v));
+    });
+  }
+
+  mirrorWeights() {
+    this.weightOp('Mirror Weights', (o) => {
+      if (!o.mesh.groups.length) return false;
+      mirrorWeightsX(o.mesh, ops.mirrorMap(o.mesh));
+      this.status('Weights mirrored from +X to −X');
+    });
+  }
+
+  clearWeightGroup() {
+    this.weightOp('Clear Group', (o) => {
+      const g = this.weightGroup ? o.mesh.groups.indexOf(this.weightGroup) : -1;
+      if (g < 0) return false;
+      for (let v = 0; v < o.mesh.verts.length; v++) if (o.mesh.vw[v]) o.mesh.vw[v] = o.mesh.vw[v].filter(([x]) => x !== g);
+    });
+  }
 
   /* ================================================================ UV actions */
   uvUnwrap() {
     const a = this.editObj;
     if (!a) return;
-    let res = { charts: 0, fallback: 0 };
+    let res = { charts: 0, fallback: 0, pinned: 0 };
     this.editOp('Unwrap', (m) => { res = uvOps.unwrapLSCM(m); });
+    if (res.pinned) { this.status(`Unwrapped ${res.charts} island${res.charts > 1 ? 's' : ''} · ${res.pinned} kept in place by pins`, 4000); return; }
     this.status(res.fallback ? `Unwrapped ${res.charts} islands (${res.fallback} closed part${res.fallback > 1 ? 's' : ''} without seams used smart projection)` : `Unwrapped ${res.charts} island${res.charts > 1 ? 's' : ''}`, 4000);
   }
   uvSmart() { let n = 0; this.editOp('Smart UV Project', (m) => { n = uvOps.smartProject(m); }); this.status(`${n} islands`); }
@@ -1487,10 +2681,42 @@ export class App {
       return;
     }
     if (e.key === 'Tab') { e.preventDefault(); if (this.mode === 'object' || this.mode === 'edit') this.toggleEdit(); else this.setMode('object'); return; }
+    if (this.mode === 'paint' && !ctrl) {
+      const pt = this.painter;
+      if (k === 'x') { pt.swapColors(); return; }
+      if (k === '[' || k === ']') { const o = pt.opts; o.size = Math.max(1, Math.min(512, k === '[' ? (o.size > 4 ? o.size / 1.2 : o.size - 1) : (o.size >= 4 ? o.size * 1.2 : o.size + 1))); o.size = o.size < 8 ? Math.round(o.size) : Math.round(o.size * 10) / 10; pt.saveSettings(); this.emit('paint'); this.vp.requestRender(); this.paintRedraw(); return; }
+      const t = PAINT_TOOLS.find((x) => x.key?.toLowerCase() === k);
+      if (t) { pt.setTool(t.tool); return; }
+      if (e.key === 'Escape') { const d = pt.doc(); if (d?.selection) { d.selection = null; this.paintRedraw(); } return; }
+      if (k === 'f' || e.key === '.') return this.frameSelected();
+      return;
+    }
     if (e.key === 'Escape') return;
-    if (e.key === 'Delete' || (k === 'x' && !ctrl)) { if (this.mode === 'object') this.deleteObjects(); else if (this.isEditLike) this.deleteElements(); return; }
+    if (e.key === 'Delete' || (k === 'x' && !ctrl)) { if (this.mode === 'object') this.deleteObjects(); else if (this.editObj?.armature) this.deleteBonesOp(); else if (this.isEditLike) this.deleteElements(); return; }
+    if (this.mode === 'pose') {
+      if (ctrl && k === 'c') { e.preventDefault(); return this.copyPose(); }
+      if (ctrl && k === 'v') { e.preventDefault(); return this.pastePose(e.shiftKey); }
+      if (k === 'm' && e.shiftKey && !ctrl) return this.selectMirrorBones(true);
+      if (k === 'k' && e.shiftKey && !ctrl) return this.keyWholeRig();
+      if (k === 'r' && e.altKey) return this.clearPose();
+      if (k === 'i' && e.altKey) return this.deleteKey();
+      if (k === 'i' && !ctrl) return this.insertKey();
+    }
+    if ((this.mode === 'pose' || this.mode === 'object') && this.animArm) {
+      if (e.key === ' ') { e.preventDefault(); return this.togglePlay(); }
+      if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') { e.preventDefault(); return this.setFrame(Math.round(this.frame) + (e.key === 'ArrowRight' ? 1 : -1)); }
+      if (e.key === 'ArrowUp' || e.key === 'ArrowDown') { e.preventDefault(); return this.jumpKey(e.key === 'ArrowUp' ? 1 : -1); }
+    }
+    if (this.isEditLike && this.editObj?.armature) {
+      if (k === '1') return this.setSelectMode('vert');
+      if (k === '2') return this.setSelectMode('edge');
+      if (k === 'e') return this.extrudeBone('key');
+      if (k === 'l') return this.selectLinked();
+      if (k === 'g' || k === 'r' || k === 's' || k === 'a' || k === 'i' || e.key === 'Tab' || e.code.startsWith('Numpad') || k === '.' || k === 'home') { /* handled below */ } else return;
+    }
     if (k === 'g') return void this.startTransform('move', 'key');
     if (k === 'r' && !ctrl && !(this.isEditLike && e.shiftKey)) return void this.startTransform('rotate', 'key');
+    if (k === 's' && e.altKey && this.mode === 'edit') return this.shrinkFatten();
     if (k === 's' && !ctrl) return void this.startTransform('scale', 'key');
     if (k === 'a' && e.altKey) return this.selectNone();
     if (k === 'a' && !ctrl) return this.selectAll();
@@ -1550,4 +2776,40 @@ function closestOnSegment(o: THREE.Vector3, d: THREE.Vector3, A: THREE.Vector3, 
   if (Math.abs(den) < 1e-12) return 0.5;
   const t = (b * e - c * dd) / den;
   return Math.max(0, Math.min(1, t));
+}
+
+/** Two meshes side by side in one (no welding). */
+function joinMeshes(a: Mesh, b: Mesh): Mesh {
+  const m = a.clone();
+  const off = m.verts.length;
+  if (b.groups.length) {
+    const gmap = b.groups.map((g) => m.groupIndex(g, true));
+    while (m.vw.length < off) m.vw.push([]);
+    for (let i = 0; i < b.verts.length; i++) m.vw[off + i] = b.weightsOf(i).map(([g, w]) => [gmap[g], w]);
+  }
+  for (const p of b.verts) m.verts.push([p[0], p[1], p[2]]);
+  for (const f of b.faces) m.faces.push({ v: f.v.map((x) => x + off), uv: f.uv.map((u) => [u[0], u[1]]) });
+  m.changed();
+  return m;
+}
+
+/** Split a mesh into its connected parts (faces sharing vertices). */
+function meshParts(src: Mesh): Mesh[] {
+  const parent = src.verts.map((_, i) => i);
+  const find = (x: number): number => { while (parent[x] !== x) { parent[x] = parent[parent[x]]; x = parent[x]; } return x; };
+  for (const f of src.faces) for (let i = 1; i < f.v.length; i++) { const a = find(f.v[0]), b = find(f.v[i]); if (a !== b) parent[a] = b; }
+  for (const [a, b] of src.looseEdges) { const x = find(a), y = find(b); if (x !== y) parent[x] = y; }
+  const comp = new Map<number, number[]>();
+  src.faces.forEach((f, i) => { const r = find(f.v[0]); (comp.get(r) ?? comp.set(r, []).get(r)!).push(i); });
+  if (comp.size < 2) return [src];
+  return [...comp.values()].map((fs) => {
+    const m = src.clone();
+    const keep = new Set(fs);
+    m.faces = m.faces.filter((_, i) => keep.has(i));
+    m.looseEdges = [];
+    m.clearSelection();
+    m.changed();
+    m.cleanup();
+    return m;
+  });
 }

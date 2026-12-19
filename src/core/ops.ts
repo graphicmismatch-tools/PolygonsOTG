@@ -70,7 +70,7 @@ export function extrudeFaces(m: Mesh): ExtrudeResult {
     }
   }
   const map = new Map<number, number>();
-  for (const fi of region) for (const v of m.faces[fi].v) if (!map.has(v)) map.set(v, m.addVert(m.verts[v]));
+  for (const fi of region) for (const v of m.faces[fi].v) if (!map.has(v)) map.set(v, m.addVert(m.verts[v], v));
 
   const sideFaces: number[] = [];
   for (const [a, b, f] of boundary) {
@@ -93,7 +93,7 @@ export function extrudeFaces(m: Mesh): ExtrudeResult {
 export function extrudeEdges(m: Mesh): ExtrudeResult {
   const edges = [...m.selE].map(parseKey);
   const map = new Map<number, number>();
-  const dup = (v: number) => { let n = map.get(v); if (n === undefined) { n = m.addVert(m.verts[v]); map.set(v, n); } return n; };
+  const dup = (v: number) => { let n = map.get(v); if (n === undefined) { n = m.addVert(m.verts[v], v); map.set(v, n); } return n; };
   const newSelE = new Set<string>();
   let nrm: V3 = [0, 0, 0];
   for (const [a0, b0] of edges) {
@@ -157,7 +157,7 @@ export function insetFaces(m: Mesh): InsetHandle | null {
     const f = m.faces[fi];
     const center = m.faceCenter(fi);
     const normal = m.faceNormal(fi);
-    const inner = f.v.map((v) => { const nv = m.addVert(m.verts[v]); records.push({ nv, from: [...m.verts[v]] as V3, center, normal }); return nv; });
+    const inner = f.v.map((v) => { const nv = m.addVert(m.verts[v], v); records.push({ nv, from: [...m.verts[v]] as V3, center, normal }); return nv; });
     const n = f.v.length;
     const cuv = avg2(f.uv);
     const innerUV = f.uv.map((u) => lerp2(u, cuv, 0.2));
@@ -195,7 +195,7 @@ export function subdivideFaces(m: Mesh, smooth = false) {
   const midOf = (a: number, b: number) => {
     const k = ekey(a, b);
     let v = mid.get(k);
-    if (v === undefined) { v = m.addVert(lerp(m.verts[a], m.verts[b], 0.5)); mid.set(k, v); }
+    if (v === undefined) { v = m.addVert(lerp(m.verts[a], m.verts[b], 0.5), [[a, 0.5], [b, 0.5]]); mid.set(k, v); }
     return v;
   };
   const newFaces: Face[] = [];
@@ -203,7 +203,7 @@ export function subdivideFaces(m: Mesh, smooth = false) {
   for (const fi of sel) {
     const f = m.faces[fi];
     const n = f.v.length;
-    const c = m.addVert(m.faceCenter(fi));
+    const c = m.addVert(m.faceCenter(fi), m.faces[fi].v.map((x) => [x, 1 / m.faces[fi].v.length] as [number, number]));
     const cuv = avg2(f.uv);
     for (let i = 0; i < n; i++) {
       const prev = (i + n - 1) % n, next = (i + 1) % n;
@@ -280,7 +280,7 @@ export function loopCut(m: Mesh, startKey: string, cuts = 1): LoopCutHandle | nu
   const newV = new Map<string, { a: number; b: number; vs: number[] }>();
   for (const [a, b] of ring.edges) {
     const vs: number[] = [];
-    for (let c = 1; c <= cuts; c++) vs.push(m.addVert(lerp(m.verts[a], m.verts[b], c / (cuts + 1))));
+    for (let c = 1; c <= cuts; c++) vs.push(m.addVert(lerp(m.verts[a], m.verts[b], c / (cuts + 1)), [[a, 1 - c / (cuts + 1)], [b, c / (cuts + 1)]]));
     newV.set(ekey(a, b), { a, b, vs });
   }
   const vAt = (a: number, b: number, c: number) => {
@@ -538,7 +538,7 @@ function planarUV(pts: V3[]): V2[] {
 
 export function flipFaces(m: Mesh, which?: number[]) {
   const list = which ?? [...m.selF];
-  for (const fi of list) { const f = m.faces[fi]; f.v.reverse(); f.uv.reverse(); }
+  for (const fi of list) { const f = m.faces[fi]; f.v.reverse(); f.uv.reverse(); f.pin?.reverse(); }
   m.changed();
 }
 
@@ -564,7 +564,7 @@ export function recalcNormals(m: Mesh, onlySelected = true) {
           const g = m.faces[nf];
           const gi = g.v.indexOf(a);
           // consistent neighbour traverses the edge b->a
-          if (g.v[(gi + 1) % g.v.length] === b) { g.v.reverse(); g.uv.reverse(); }
+          if (g.v[(gi + 1) % g.v.length] === b) { g.v.reverse(); g.uv.reverse(); g.pin?.reverse(); }
           visited.add(nf);
           queue.push(nf);
         }
@@ -580,7 +580,7 @@ export function recalcNormals(m: Mesh, onlySelected = true) {
       const p0 = sub(m.verts[f.v[0]], c);
       for (let i = 1; i + 1 < f.v.length; i++) vol += dot(p0, cross(sub(m.verts[f.v[i]], c), sub(m.verts[f.v[i + 1]], c)));
     }
-    if (vol < 0) for (const fi of comp) { m.faces[fi].v.reverse(); m.faces[fi].uv.reverse(); }
+    if (vol < 0) for (const fi of comp) { m.faces[fi].v.reverse(); m.faces[fi].uv.reverse(); m.faces[fi].pin?.reverse(); }
   }
   m.changed();
 }
@@ -637,7 +637,7 @@ export function triangulateFace(verts: V3[], loop: number[]): [number, number, n
 /** Duplicate selected geometry (faces + loose selected edges). New geometry becomes selected. */
 export function duplicateSelection(m: Mesh): number[] {
   const map = new Map<number, number>();
-  const dup = (v: number) => { let n = map.get(v); if (n === undefined) { n = m.addVert(m.verts[v]); map.set(v, n); } return n; };
+  const dup = (v: number) => { let n = map.get(v); if (n === undefined) { n = m.addVert(m.verts[v], v); map.set(v, n); } return n; };
   const newF: number[] = [];
   for (const fi of [...m.selF]) { const f = m.faces[fi]; newF.push(m.addFace(f.v.map(dup), f.uv)); }
   for (const k of m.selE) {
@@ -663,7 +663,7 @@ export function splitSelection(m: Mesh) {
   const map = new Map<number, number>();
   for (const fi of sel) {
     const f = m.faces[fi];
-    f.v = f.v.map((v) => { if (!shared.has(v)) return v; let n = map.get(v); if (n === undefined) { n = m.addVert(m.verts[v]); map.set(v, n); } return n; });
+    f.v = f.v.map((v) => { if (!shared.has(v)) return v; let n = map.get(v); if (n === undefined) { n = m.addVert(m.verts[v], v); map.set(v, n); } return n; });
   }
   m.changed();
   m.flush('face');
@@ -830,7 +830,7 @@ export function subdivideEdges(m: Mesh, cuts = 1) {
     const chain = [a];
     for (let c = 1; c <= cuts; c++) {
       const t = c / (cuts + 1);
-      const nv = m.addVert(lerp(m.verts[a], m.verts[b], t));
+      const nv = m.addVert(lerp(m.verts[a], m.verts[b], t), [[a, 1 - t], [b, t]]);
       // insert between prev and b; relative t on the remaining segment
       splitEdgeInFaces(m, prev, b, nv, 1 / (cuts + 2 - c));
       chain.push(nv);
@@ -954,7 +954,7 @@ export function knifeCut(m: Mesh, hits: KnifeHit[]): number {
         const prev = done.get(k);
         if (prev !== undefined) v = prev;
         else {
-          v = m.addVert(lerp(m.verts[a], m.verts[b], t));
+          v = m.addVert(lerp(m.verts[a], m.verts[b], t), [[a, 1 - t], [b, t]]);
           splitEdgeInFaces(m, a, b, v, t);
           if (m.seams.has(ekey(a, b))) { m.seams.delete(ekey(a, b)); m.seams.add(ekey(a, v)); m.seams.add(ekey(v, b)); }
           done.set(k, v);
@@ -975,4 +975,122 @@ export function knifeCut(m: Mesh, hits: KnifeHit[]): number {
   m.selE = cutEdges;
   m.flush('edge');
   return cuts;
+}
+
+// ---------------------------------------------------------------- spin / poke / shrink-fatten / randomize
+
+/**
+ * Lathe: sweep the selected edges (or the outline of selected faces) around an
+ * axis through `pivot`. A full 360° sweep welds the ends; vertices on the
+ * axis are shared so poles close up. Returns false when nothing is selected.
+ */
+export function spin(m: Mesh, angleDeg: number, steps: number, axis: 0 | 1 | 2, pivot: V3 = [0, 0, 0]): boolean {
+  steps = Math.max(1, Math.min(256, Math.round(steps)));
+  const profile: [number, number][] = [];
+  for (const k of m.selE) {
+    const e = m.edge(k);
+    if (!e) continue;
+    const selFaces = e.faces.filter((f) => m.selF.has(f)).length;
+    if (selFaces <= 1) profile.push([e.a, e.b]);
+  }
+  if (!profile.length) return false;
+  const full = Math.abs(Math.abs(angleDeg) - 360) < 1e-6;
+  const ang = (angleDeg * Math.PI) / 180;
+  const pverts = [...new Set(profile.flat())];
+  const a1 = ((axis + 1) % 3) as 0 | 1 | 2, a2 = ((axis + 2) % 3) as 0 | 1 | 2;
+  // profile height range for v coordinates
+  let lo = Infinity, hi = -Infinity;
+  for (const v of pverts) { lo = Math.min(lo, m.verts[v][axis]); hi = Math.max(hi, m.verts[v][axis]); }
+  const vOf = (v: number) => (hi > lo ? (m.verts[v][axis] - lo) / (hi - lo) : 0);
+  const onAxis = (v: number) => Math.hypot(m.verts[v][a1] - pivot[a1], m.verts[v][a2] - pivot[a2]) < 1e-6;
+  // ring[s][v] = vertex index of v at step s
+  const rings: Map<number, number>[] = [new Map(pverts.map((v) => [v, v]))];
+  const last = full ? steps - 1 : steps;
+  for (let s = 1; s <= last; s++) {
+    const t = (ang * s) / steps, c = Math.cos(t), sn = Math.sin(t);
+    const ring = new Map<number, number>();
+    for (const v of pverts) {
+      if (onAxis(v)) { ring.set(v, v); continue; }
+      const p = m.verts[v];
+      const x = p[a1] - pivot[a1], y = p[a2] - pivot[a2];
+      const q: V3 = [p[0], p[1], p[2]];
+      q[a1] = pivot[a1] + x * c - y * sn; q[a2] = pivot[a2] + x * sn + y * c;
+      ring.set(v, m.addVert(q, v));
+    }
+    rings.push(ring);
+  }
+  if (full) rings.push(rings[0]);
+  const created: number[] = [];
+  for (let s = 0; s < steps; s++) {
+    const r0 = rings[s], r1 = rings[s + 1];
+    const u0 = s / steps, u1 = (s + 1) / steps;
+    for (const [a, b] of profile) {
+      const v = [r0.get(a)!, r0.get(b)!, r1.get(b)!, r1.get(a)!];
+      const uv: V2[] = [[u0, vOf(a)], [u0, vOf(b)], [u1, vOf(b)], [u1, vOf(a)]];
+      // drop repeated pole corners so the face stays valid
+      const fv: number[] = [], fuv: V2[] = [];
+      v.forEach((x, i) => { if (!fv.includes(x)) { fv.push(x); fuv.push(uv[i]); } });
+      if (fv.length >= 3) created.push(m.addFace(fv, fuv));
+    }
+  }
+  // remove the swept loose edges, they're now face edges
+  m.changed();
+  m.cleanup();
+  m.clearSelection();
+  const total = m.faces.length;
+  for (let i = total - created.length; i < total; i++) if (i >= 0) m.selF.add(i);
+  m.flush('face');
+  recalcNormals(m, true);
+  return true;
+}
+
+/** Replace each selected face by a fan of triangles around a new centre vertex. */
+export function pokeFaces(m: Mesh, offset = 0): number {
+  const sel = [...m.selF];
+  if (!sel.length) return 0;
+  const remove = new Set(sel);
+  const newFaces: { v: number[]; uv: V2[] }[] = [];
+  const centers: number[] = [];
+  for (const fi of sel) {
+    const f = m.faces[fi];
+    const n = m.faceNormal(fi);
+    const c = m.faceCenter(fi);
+    const ci = m.addVert([c[0] + n[0] * offset, c[1] + n[1] * offset, c[2] + n[2] * offset], f.v.map((v) => [v, 1 / f.v.length] as [number, number]));
+    centers.push(ci);
+    const cuv = avg2(f.uv);
+    for (let i = 0; i < f.v.length; i++) {
+      const j = (i + 1) % f.v.length;
+      newFaces.push({ v: [f.v[i], f.v[j], ci], uv: [f.uv[i], f.uv[j], [cuv[0], cuv[1]]] });
+    }
+  }
+  m.faces = m.faces.filter((_, i) => !remove.has(i));
+  const start = m.faces.length;
+  for (const f of newFaces) m.faces.push(f);
+  m.changed();
+  m.clearSelection();
+  for (let i = start; i < m.faces.length; i++) m.selF.add(i);
+  m.flush('face');
+  return sel.length;
+}
+
+/** Move selected vertices along their normals (Alt+S style). */
+export function shrinkFatten(m: Mesh, dist: number) {
+  const vs = selectedVerts(m);
+  const ns = vs.map((v) => m.vertNormal(v));
+  vs.forEach((v, i) => { const p = m.verts[v], n = ns[i]; m.verts[v] = [p[0] + n[0] * dist, p[1] + n[1] * dist, p[2] + n[2] * dist]; });
+  m.touch();
+}
+
+/** Deterministic pseudo random jitter of selected vertices (optionally only along normals). */
+export function randomizeVerts(m: Mesh, amount: number, seed = 1, normalOnly = false) {
+  let s = (Math.floor(seed) * 2654435761) >>> 0 || 1;
+  const rnd = () => { s ^= s << 13; s >>>= 0; s ^= s >>> 17; s ^= s << 5; s >>>= 0; return s / 4294967296 * 2 - 1; };
+  const vs = selectedVerts(m);
+  const ns = normalOnly ? vs.map((v) => m.vertNormal(v)) : [];
+  vs.forEach((v, i) => {
+    const p = m.verts[v];
+    if (normalOnly) { const d = rnd() * amount, n = ns[i]; m.verts[v] = [p[0] + n[0] * d, p[1] + n[1] * d, p[2] + n[2] * d]; }
+    else m.verts[v] = [p[0] + rnd() * amount, p[1] + rnd() * amount, p[2] + rnd() * amount];
+  });
+  m.touch();
 }
