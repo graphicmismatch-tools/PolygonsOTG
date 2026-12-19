@@ -56,6 +56,12 @@ input { font: inherit; color: inherit; }
 .tab { width: 48px; color: var(--fg2); display: grid; place-items: center; border-right: 1px solid var(--rule2); }
 .tab:last-child { border-right: 0; }
 .tab.active { background: var(--accent); color: var(--on-accent); }
+.tablabel { display: none; }
+@media (min-width: 1100px) {
+  .tab { width: auto; padding: 0 12px; display: flex; align-items: center; gap: 6px; }
+  .tablabel { display: inline; font-size: 12px; }
+}
+.panelclose { display: none; }
 .spacer { flex: 1; }
 .objname { align-self: center; color: var(--fg2); max-width: 30vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 10px; }
 .objname::before { content: '['; color: var(--rule); margin-right: 1ch; }
@@ -67,7 +73,7 @@ input { font: inherit; color: inherit; }
 /* ---------------------------------------------------------------- layout */
 .main { flex: 1; display: flex; min-height: 0; position: relative; }
 .left-handed .main { flex-direction: row-reverse; }
-.rail { width: var(--rail); flex: none; background: var(--bg2); border-right: 1px solid var(--rule); overflow-y: auto; overflow-x: hidden; padding: 0 0 40px; touch-action: pan-y; scrollbar-width: none; }
+.rail { width: var(--rail); flex: none; background: var(--bg2); border-right: 1px solid var(--rule); overflow-y: auto; overflow-x: hidden; padding: 0 0 4px; touch-action: pan-y; scrollbar-width: none; }
 .rail::-webkit-scrollbar { display: none; }
 .left-handed .rail { border-right: 0; border-left: 1px solid var(--rule); }
 .rail-group { display: flex; flex-direction: column; align-items: stretch; gap: 0; }
@@ -78,6 +84,11 @@ input { font: inherit; color: inherit; }
 .tool.active::after { color: var(--on-accent); }
 .tool.more::after { content: '›'; position: absolute; right: 3px; bottom: 1px; font-size: 12px; line-height: 1; color: var(--fg2); }
 .tool.danger { color: var(--danger); }
+.tool.toggle.active { background: var(--accent-soft); color: var(--accent2); box-shadow: inset 3px 0 0 var(--accent); }
+.left-handed .tool.toggle.active { box-shadow: inset -3px 0 0 var(--accent); }
+.tool.toggle.active::after { color: var(--accent2); }
+.railmore { position: sticky; bottom: 0; width: 100%; height: 24px; background: var(--bg3); border-top: 1px solid var(--accent); color: var(--accent2); font-size: 10px; line-height: 1; display: flex; align-items: center; justify-content: center; white-space: pre; }
+.railmore::after { content: ' more'; }
 .tool.uvtool::before { content: 'uv'; position: absolute; left: 3px; top: 1px; font-size: 9px; line-height: 1; color: var(--accent); }
 .tool.active.uvtool::before { color: var(--on-accent); }
 
@@ -121,13 +132,15 @@ input.num:focus, input.text:focus { outline: none; border-color: var(--accent); 
 .param .mbtn.small { border: 0; border-left: 1px solid var(--rule2); background: transparent; }
 .pname { font-size: 11px; color: var(--fg2); margin-right: 4px; }
 .pval { min-width: 7ch; text-align: center; font-variant-numeric: tabular-nums; }
+button.pval.cycle { height: 32px; color: var(--accent2); text-decoration: underline dotted; text-underline-offset: 3px; }
 
 /* ---------------------------------------------------------------- status & nav */
 .status { position: absolute; left: 0; bottom: 0; right: 0; pointer-events: none; font-size: 11px; color: var(--fg2); z-index: 2; display: flex; flex-wrap: nowrap; white-space: nowrap; overflow: hidden; gap: 0 1ch; padding: 2px 8px; background: var(--bg2); border-top: 1px solid var(--rule); }
 .status .stats { flex: none; font-variant-numeric: tabular-nums; color: var(--fg3); }
+.status .smode { flex: none; color: var(--on-accent); background: var(--accent); padding: 0 6px; margin-left: -8px; }
 .status .hint::before { content: '│ '; color: var(--rule); }
 .status .hint { color: var(--fg2); min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.nav { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); display: flex; flex-direction: column; gap: 0; z-index: 3; border: 1px solid var(--rule); background: var(--bg2); }
+.nav { position: absolute; right: 6px; /* centred, but never up under the orientation gizmo */ top: max(108px, calc(50% - 113px)); display: flex; flex-direction: column; gap: 0; z-index: 3; border: 1px solid var(--rule); background: var(--bg2); }
 .left-handed .nav { right: auto; left: 6px; }
 .navbtn { width: 44px; height: 44px; display: grid; place-items: center; touch-action: none; }
 .navbtn + .navbtn { border-top: 1px solid var(--rule2); }
@@ -210,6 +223,7 @@ input[type='range']::-moz-range-thumb { width: 12px; height: 22px; background: v
 .menu-check:empty { min-width: 0; }
 .menu-label { flex: 1; }
 .menu-hint { color: var(--fg2); font-size: 11px; }
+.menu-more { position: sticky; bottom: 0; text-align: center; font-size: 11px; color: var(--accent2); background: linear-gradient(transparent, var(--bg) 40%); padding: 10px 0 3px; pointer-events: none; }
 .menu-sep { height: 0; border-top: 1px dashed var(--rule); margin: 2px 0; }
 .dialog-backdrop { position: fixed; inset: 0; z-index: 60; background: hsl(var(--h) var(--s) 4% / 0.7); display: grid; place-items: center; padding: 12px; }
 .dialog { background: var(--bg); border: 1px solid var(--fg2); width: min(600px, 100%); max-height: 88vh; display: flex; flex-direction: column; }
@@ -239,6 +253,11 @@ table.help td:first-child { color: var(--accent2); white-space: nowrap; padding-
   .tab { width: 42px; }
   .objname { display: none; }
   .panel { position: absolute; right: 0; top: 0; bottom: 0; z-index: 20; width: min(320px, 88vw); border-left: 1px solid var(--fg2); }
+  .panelclose { display: flex; align-items: center; justify-content: space-between; position: sticky; top: 0; z-index: 2; margin: 0 -10px; padding: 0 0 0 10px; background: var(--bg3); border-bottom: 1px solid var(--rule); color: var(--accent2); font-size: 11px; text-transform: uppercase; }
+  /* status: stats on one line, the hint below it (up to two lines) instead of cut off */
+  .status { flex-wrap: wrap; white-space: normal; }
+  .status .hint { flex-basis: 100%; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; line-height: 1.3; }
+  .status .hint::before { content: ''; }
   .left-handed .panel { right: auto; left: 0; border-right: 1px solid var(--fg2); }
   .tool { height: 44px; }
   .chip { min-height: 34px; min-width: 36px; padding: 0 6px; }
@@ -248,6 +267,7 @@ table.help td:first-child { color: var(--accent2); white-space: nowrap; padding-
 @media (max-height: 460px) {
   :root { --top: 40px; }
   .navbtn { width: 38px; height: 38px; }
+  .nav { top: max(108px, calc(50% - 97px)); }
 }
 
 /* ---------------------------------------------------------------- tooltips */
@@ -307,7 +327,7 @@ select.select { height: 32px; background: var(--bg); color: var(--fg); border: 1
 .anchor-grid { display: grid; grid-template-columns: repeat(3, 40px); gap: 0; margin: 4px 0 8px; }
 .anchor-grid .segbtn { height: 36px; margin: 0 -1px -1px 0; }
 /* ---------------------------------------------------------------- timeline */
-.timeline { position: absolute; left: 0; right: 0; bottom: 19px; z-index: 3; display: flex; align-items: center; background: var(--bg2); border-top: 1px solid var(--rule); }
+.timeline { position: absolute; left: 0; right: 0; bottom: var(--status-h, 19px); z-index: 3; display: flex; align-items: center; background: var(--bg2); border-top: 1px solid var(--rule); }
 .timeline .chip { border-width: 0 1px 0 0; min-height: 40px; }
 .tl-track { position: relative; flex: 1; min-width: 80px; height: 40px; margin: 0 14px; touch-action: none; cursor: ew-resize; }
 .tl-track::before { content: ''; position: absolute; left: 0; right: 0; top: 50%; border-top: 1px solid var(--rule); }

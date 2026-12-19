@@ -409,6 +409,12 @@ export function showMenu(anchor: HTMLElement, items: MenuItem[], title?: string)
   if (y + bh > vh - 6) y = Math.max(6, vh - bh - 6);
   box.style.left = `${x}px`;
   box.style.top = `${y}px`;
+  // long menus scroll: show that there's more below until the end is reached
+  if (box.scrollHeight > box.clientHeight + 4) {
+    const more = h('div', { class: 'menu-more' }, '▾ more');
+    box.append(more);
+    box.addEventListener('scroll', () => more.classList.toggle('hidden', box.scrollTop + box.clientHeight >= box.scrollHeight - 4));
+  }
 }
 
 /** Simple modal dialog. */

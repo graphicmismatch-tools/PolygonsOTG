@@ -24,14 +24,14 @@ import { encodePNG, decodeImage } from '../paint/imageStore';
 import { loadPerf, savePerf } from './perf';
 import { ViewGizmo } from '../render/viewGizmo';
 
-const MODES: { id: AppMode; label: string; icon: string }[] = [
-  { id: 'object', label: 'Object', icon: 'modeObject' },
-  { id: 'edit', label: 'Edit', icon: 'modeEdit' },
-  { id: 'sculpt', label: 'Sculpt', icon: 'modeSculpt' },
-  { id: 'uv', label: 'UV editing', icon: 'modeUV' },
-  { id: 'weight', label: 'Weight paint', icon: 'modeWeight' },
-  { id: 'pose', label: 'Pose', icon: 'modePose' },
-  { id: 'paint', label: 'Texture paint', icon: 'modePaint' },
+const MODES: { id: AppMode; label: string; short: string; icon: string }[] = [
+  { id: 'object', label: 'Object', short: 'Object', icon: 'modeObject' },
+  { id: 'edit', label: 'Edit', short: 'Edit', icon: 'modeEdit' },
+  { id: 'sculpt', label: 'Sculpt', short: 'Sculpt', icon: 'modeSculpt' },
+  { id: 'uv', label: 'UV editing', short: 'UV', icon: 'modeUV' },
+  { id: 'weight', label: 'Weight paint', short: 'Weights', icon: 'modeWeight' },
+  { id: 'pose', label: 'Pose', short: 'Pose', icon: 'modePose' },
+  { id: 'paint', label: 'Texture paint', short: 'Paint', icon: 'modePaint' },
 ];
 /** Modes offered for armature objects. */
 const ARM_MODES: AppMode[] = ['object', 'edit', 'pose'];
@@ -124,6 +124,8 @@ export class UI {
     ro.observe(this.viewUV);
     ro.observe(this.viewPaint);
     new ResizeObserver(() => this.tex.resize()).observe(this.viewPaint);
+    // the status bar wraps to two lines on phones: keep the timeline sitting on top of it
+    new ResizeObserver(() => this.view3d.style.setProperty('--status-h', `${this.statusEl.offsetHeight}px`)).observe(this.statusEl);
     window.addEventListener('resize', () => { app.resize(); this.uv.resize(); this.tex.resize(); });
     this.renderAll();
   }
@@ -186,7 +188,7 @@ export class UI {
       class: `tab${app.mode === m.id ? ' active' : ''}`,
       tip: `${m.label} mode`,
       onclick: () => { app.setMode(m.id); if (m.id === 'paint' && app.mode === 'paint') this.paint.ensureTexture(); },
-    }, icon(m.icon, 22))));
+    }, icon(m.icon, 22), h('span', { class: 'tablabel' }, m.short))));
     const undo = h('button', { class: 'iconbtn', tip: app.history.undoLabel ? `Undo ${app.history.undoLabel}` : 'Undo', disabled: !app.history.canUndo && !app.modal, onclick: () => app.undo() }, icon('undo'));
     const redo = h('button', { class: 'iconbtn', tip: 'Redo', disabled: !app.history.canRedo, onclick: () => app.redo() }, icon('redo'));
     const panel = h('button', { class: `iconbtn${app.settings.panelOpen ? ' on' : ''}`, tip: 'Properties panel', onclick: () => { app.settings.panelOpen = !app.settings.panelOpen; this.renderAll(); } }, icon('panel'));
@@ -371,8 +373,11 @@ export class UI {
 
   /* ================================================================ left rail */
   /** Icon tool button; `name` is the friendly name shown on long-press. */
-  btn(iconName: string, name: string, action: () => void, opts: { active?: boolean; cls?: string; disabled?: boolean } = {}) {
-    return h('button', { class: `tool${opts.active ? ' active' : ''}${opts.cls ? ' ' + opts.cls : ''}`, tip: name, disabled: opts.disabled, onclick: action }, icon(iconName, 24));
+  /** Rail button. `toggle` marks an on/off switch (drawn differently from the active tool of a group). */
+  btn(iconName: string, name: string, action: () => void, opts: { active?: boolean; cls?: string; disabled?: boolean; toggle?: boolean } = {}) {
+    const b = h('button', { class: `tool${opts.active ? ' active' : ''}${opts.toggle ? ' toggle' : ''}${opts.cls ? ' ' + opts.cls : ''}`, tip: name, disabled: opts.disabled, onclick: action }, icon(iconName, 24));
+    if (opts.toggle) b.setAttribute('aria-pressed', String(!!opts.active));
+    return b;
   }
   group(...items: (HTMLElement | null)[]) {
     return h('div', { class: 'rail-group' }, ...items);
@@ -426,6 +431,16 @@ export class UI {
   }
 
   renderRail() {
+    this.renderRailTools();
+    // the rail scrolls when its tools don't fit (phones, landscape): say so, and let a tap page down
+    const more = h('button', { class: 'railmore hidden', tip: 'More tools below', onclick: () => this.rail.scrollBy({ top: this.rail.clientHeight * 0.7, behavior: 'smooth' }) }, '▾');
+    this.rail.append(more);
+    const update = () => more.classList.toggle('hidden', this.rail.scrollTop + this.rail.clientHeight >= this.rail.scrollHeight - 8);
+    this.rail.onscroll = update;
+    requestAnimationFrame(update);
+  }
+
+  private renderRailTools() {
     const app = this.app;
     clear(this.rail);
     const T = (kind: 'move' | 'rotate' | 'scale') => () => app.startTransform(kind, 'button');
@@ -504,7 +519,7 @@ export class UI {
           ]),
         ),
         this.group(
-          this.btn('symmetrize', app.armObj?.armature?.mirrorPose ? 'Mirror posing: on' : 'Mirror posing: off', () => app.setMirrorPose(!app.armObj?.armature?.mirrorPose), { active: !!app.armObj?.armature?.mirrorPose }),
+          this.btn('symmetrize', app.armObj?.armature?.mirrorPose ? 'Mirror posing: on' : 'Mirror posing: off', () => app.setMirrorPose(!app.armObj?.armature?.mirrorPose), { active: !!app.armObj?.armature?.mirrorPose, toggle: true }),
           this.menuBtn('film', 'Animation presets', () => {
             const arm = app.armObj?.armature;
             return arm ? presetsFor(arm).map((p) => ({ label: p.label, hint: p.hint, action: () => app.applyAnimPreset(p.id) })) : [];
@@ -516,7 +531,7 @@ export class UI {
       this.rail.append(
         this.group(...WEIGHT_TOOLS.map((t) => this.btn(t.icon, `${t.label} — ${t.hint}`, () => { w.tool = t.tool; this.renderRail(); this.renderEditBar(); }, { active: w.tool === t.tool }))),
         this.group(
-          this.btn('mirror', 'X symmetry (.L ↔ .R)', () => { w.symmetryX = !w.symmetryX; this.renderRail(); }, { active: w.symmetryX }),
+          this.btn('mirror', 'X symmetry (.L ↔ .R)', () => { w.symmetryX = !w.symmetryX; this.renderRail(); }, { active: w.symmetryX, toggle: true }),
           this.btn('autoWeights', 'Automatic weights (replaces all)', () => app.autoWeightsActive()),
           this.menuBtn('tools', 'Weight tools', () => [
             { label: 'Automatic weights', hint: 'from bones', action: () => app.autoWeightsActive() },
@@ -608,14 +623,14 @@ export class UI {
       this.rail.append(
         this.group(...BRUSHES.map((br) => this.btn(BRUSH_ICONS[br.type], `${br.label} brush`, () => { b.type = br.type; this.renderRail(); this.renderPanel(); }, { active: b.type === br.type }))),
         this.group(
-          this.btn(b.invert ? 'brushSub' : 'brushAdd', b.invert ? 'Subtract (tap for add)' : 'Add (tap for subtract)', () => { b.invert = !b.invert; this.renderRail(); app.vp.requestRender(); }, { active: b.invert }),
-          this.btn('mirror', 'X symmetry', () => { b.symmetryX = !b.symmetryX; this.renderRail(); }, { active: b.symmetryX }),
+          this.btn(b.invert ? 'brushSub' : 'brushAdd', b.invert ? 'Subtract (tap for add)' : 'Add (tap for subtract)', () => { b.invert = !b.invert; this.renderRail(); app.vp.requestRender(); }, { active: b.invert, toggle: true }),
+          this.btn('mirror', 'X symmetry', () => { b.symmetryX = !b.symmetryX; this.renderRail(); }, { active: b.symmetryX, toggle: true }),
         ),
         this.group(
-          this.btn('dyntopo', b.dyntopo ? 'Dynamic topology: on (adds detail)' : 'Dynamic topology: off', () => { b.dyntopo = !b.dyntopo; this.renderRail(); this.renderEditBar(); this.renderPanel(); }, { active: b.dyntopo }),
+          this.btn('dyntopo', b.dyntopo ? 'Dynamic topology: on (adds detail)' : 'Dynamic topology: off', () => { b.dyntopo = !b.dyntopo; this.renderRail(); this.renderEditBar(); this.renderPanel(); }, { active: b.dyntopo, toggle: true }),
           this.btn('subdivide', 'Subdivide whole mesh', () => app.subdivideForSculpt(1)),
           this.menuBtn('remesh', 'Remesh / decimate', () => this.remeshItems()),
-          this.btn('shading', app.active?.smooth ? 'Shade flat' : 'Shade smooth', () => { app.setShading(!app.active?.smooth); this.renderRail(); }, { active: !!app.active?.smooth }),
+          this.btn('shading', app.active?.smooth ? 'Shade flat' : 'Shade smooth', () => { app.setShading(!app.active?.smooth); this.renderRail(); }, { active: !!app.active?.smooth, toggle: true }),
         ),
       );
     }
@@ -738,7 +753,7 @@ export class UI {
       this.group(
         this.btn('pin', 'Pin selected UVs — unwrap keeps them in place', () => uv.pinSelected(true), { cls: 'uvtool' }),
         this.btn('unpin', 'Unpin selected UVs', () => uv.pinSelected(false), { cls: 'uvtool' }),
-        this.btn('liveUnwrap', app.settings.liveUnwrap ? 'Live unwrap: on — dragging pins and editing seams re-solve islands' : 'Live unwrap: off', () => app.setLiveUnwrap(!app.settings.liveUnwrap), { cls: 'uvtool', active: app.settings.liveUnwrap }),
+        this.btn('liveUnwrap', app.settings.liveUnwrap ? 'Live unwrap: on — dragging pins and editing seams re-solve islands' : 'Live unwrap: off', () => app.setLiveUnwrap(!app.settings.liveUnwrap), { cls: 'uvtool', active: app.settings.liveUnwrap, toggle: true }),
         this.menuBtn('stretch', `Stretch display: ${uv.stretch}`, () => ([['off', 'Off'], ['angle', 'Angle (shape distortion)'], ['area', 'Area (relative size)']] as const).map(([v, l]) => ({ label: l, checked: uv.stretch === v, action: () => { uv.stretch = v; uv.redraw(); this.renderRail(); } })), `uvtool${uv.stretch !== 'off' ? ' active' : ''}`),
       ),
       this.group(
@@ -891,11 +906,15 @@ export class UI {
         bar.append(h('div', { class: 'param' },
           h('span', { class: 'pname' }, p.name),
           h('button', { class: 'mbtn small', tip: `Decrease ${p.name.toLowerCase()}`, onclick: () => app.setParam(i, p.value - p.step) }, icon('minus', 16)),
-          h('span', { class: 'pval' }, p.int && p.min === 0 && p.max === 1 ? (p.value ? 'on' : 'off') : p.int ? String(p.value) : fmt(p.value, 3)),
+          p.choices || (p.int && p.min === 0 && p.max === 1)
+            // named options and on/off: tap the value to cycle
+            ? h('button', { class: 'pval cycle', tip: `Change ${p.name.toLowerCase()}`, onclick: () => app.setParam(i, p.value >= p.max ? p.min : p.value + p.step) }, p.choices ? p.choices[p.value] ?? String(p.value) : p.value ? 'on' : 'off')
+            : h('span', { class: 'pval' }, p.int ? String(p.value) : fmt(p.value, 3)),
           h('button', { class: 'mbtn small', tip: `Increase ${p.name.toLowerCase()}`, onclick: () => app.setParam(i, p.value + p.step) }, icon('plus', 16)),
         ));
       });
-      bar.append(cancel, ok, h('div', { class: 'mhint' }, `Drag in the view to adjust ${m!.params[0].name.toLowerCase()}`));
+      const dragged = m!.params.find((p) => !p.choices) ?? m!.params[0];
+      bar.append(cancel, ok, h('div', { class: 'mhint' }, `Drag in the view to adjust ${dragged.name.toLowerCase().replace(/°$/, '')} · tap the view or ✓ to finish`));
     }
     this.renderTop();
   }
@@ -1018,6 +1037,8 @@ export class UI {
       stats = `${app.scene.objects.length} obj  V ${v}  F ${f}  Tris ${t}`;
     }
     const hint = app.statusText || this.hint();
+    const mode = MODES.find((m) => m.id === app.mode);
+    if (mode) this.statusEl.append(h('div', { class: 'smode' }, mode.short));
     this.statusEl.append(h('div', { class: 'stats' }, stats));
     if (hint) this.statusEl.append(h('div', { class: 'hint' }, hint));
   }
@@ -1039,7 +1060,7 @@ export class UI {
     if (app.tool === 'loopcut') return 'Tap an edge to insert an edge loop';
     if (app.tool === 'knife') return 'Knife: drag a line across faces to cut · starts/ends snap to vertices · 2 fingers navigate';
     if (app.isEditLike) return pen ? 'Pen: tap select, drag empty = box, drag vertex = move · fingers navigate' : 'Tap select · drag vertex to move · hold+drag box select · 1 finger orbit · 2 fingers pan/zoom · 2-finger tap undo';
-    return pen ? 'Pen: tap select, drag = box select · fingers navigate' : 'Tap select · double-tap object to edit · 1 finger orbit · 2 fingers pan/zoom';
+    return (pen ? 'Pen: tap select, drag = box select · fingers navigate' : 'Tap select · double-tap object to edit · 1 finger orbit · 2 fingers pan/zoom') + ' · long-press any icon for its name';
   }
 
   /* ================================================================ nav widget */
@@ -1086,6 +1107,8 @@ export class UI {
     if (this.panel.contains(document.activeElement) && (document.activeElement as HTMLElement).tagName === 'INPUT' && (document.activeElement as HTMLInputElement).type !== 'range') return;
     this.panelScroll = this.panel.scrollTop;
     clear(this.panel);
+    // on phones the panel covers the view: give it an obvious way out
+    this.panel.append(h('div', { class: 'panelclose' }, h('span', {}, 'Properties'), h('button', { class: 'iconbtn small', tip: 'Close panel', onclick: () => { app.settings.panelOpen = false; this.renderAll(); } }, icon('close', 18))));
     const sec = (title: string, ...c: (Node | null)[]) => h('section', { class: 'psec' }, h('h3', {}, title), ...c);
     // outliner
     const list = h('div', { class: 'outliner' }, app.scene.objects.map((o) => h('div', {

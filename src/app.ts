@@ -42,7 +42,11 @@ export interface Settings {
   liveUnwrap: boolean;
 }
 
-export interface ParamDef { name: string; value: number; min: number; max: number; step: number; drag: number; int?: boolean }
+export interface ParamDef {
+  name: string; value: number; min: number; max: number; step: number; drag: number; int?: boolean;
+  /** Named values (index = value): shown instead of the number, and tapping the value cycles them. */
+  choices?: string[];
+}
 
 export type Modal =
   | { kind: 'transform'; session: TransformSession; flavor: 'button' | 'drag' | 'key'; label: string; onCancel?: () => void; onConfirm?: () => void }
@@ -609,11 +613,13 @@ export class App {
       }
       // param modal: horizontal drag adjusts first param
       const pm = modal;
-      const p0 = pm.params[0];
+      // the first continuous parameter (named choices are tapped, not dragged)
+      const di = Math.max(0, pm.params.findIndex((q) => !q.choices));
+      const p0 = pm.params[di];
       const start = p0.value;
       let moved = false;
       const setLive = (v: number) => {
-        if (!pm.heavy) return this.setParam(0, v);
+        if (!pm.heavy) return this.setParam(di, v);
         // heavy ops: show the value while dragging, compute on release
         p0.value = Math.min(p0.max, Math.max(p0.min, p0.int ? Math.round(v) : v));
         this.emit('modal');
@@ -621,7 +627,7 @@ export class App {
       return {
         move: (mx) => { moved = true; setLive(start + (mx - x) * p0.drag); },
         end: () => { if (!moved) this.confirmModal(); else if (pm.heavy) pm.run(pm.params.map((q) => q.value)); },
-        cancel: () => this.setParam(0, start),
+        cancel: () => this.setParam(di, start),
       };
     }
 
@@ -1396,16 +1402,16 @@ export class App {
     if (!a || a.armature || !a.mesh.faces.length) { this.status('Slice needs a mesh object'); return; }
     let kept = '';
     const params: ParamDef[] = [
-      { name: 'Axis X/Y/Z', value: 1, min: 0, max: 2, step: 1, drag: 0.02, int: true },
       { name: 'Position', value: 0, min: -1, max: 1, step: 0.05, drag: 0.004 },
-      { name: 'Keep both/+/−', value: 0, min: 0, max: 2, step: 1, drag: 0.02, int: true },
+      { name: 'Axis', value: 1, min: 0, max: 2, step: 1, drag: 0.02, int: true, choices: ['X', 'Y', 'Z'] },
+      { name: 'Keep', value: 0, min: 0, max: 2, step: 1, drag: 0.02, int: true, choices: ['both', 'upper', 'lower'] },
       { name: 'Fill cut', value: 1, min: 0, max: 1, step: 1, drag: 0.02, int: true },
     ];
     this.startParamOp('Slice', params, (m, v) => {
-      const ax = v[0] as 0 | 1 | 2;
+      const ax = v[1] as 0 | 1 | 2;
       let lo = Infinity, hi = -Infinity;
       for (const p of m.verts) { lo = Math.min(lo, p[ax]); hi = Math.max(hi, p[ax]); }
-      const at = (lo + hi) / 2 + v[1] * (hi - lo) / 2;
+      const at = (lo + hi) / 2 + v[0] * (hi - lo) / 2;
       const n: V3 = [0, 0, 0]; n[ax] = 1;
       const { above, below } = csgSlice(m, n, at, v[3] === 1);
       if (v[2] === 1) { kept = 'upper part'; return above; }
@@ -1783,7 +1789,7 @@ export class App {
     this.startParamOp('Spin', [
       { name: 'Angle°', value: 360, min: -360, max: 360, step: 15, drag: 0.5 },
       { name: 'Steps', value: 16, min: 1, max: 128, step: 1, drag: 0.05, int: true },
-      { name: 'Axis XYZ', value: 1, min: 0, max: 2, step: 1, drag: 0.02, int: true },
+      { name: 'Axis', value: 1, min: 0, max: 2, step: 1, drag: 0.02, int: true, choices: ['X', 'Y', 'Z'] },
     ], (m, v) => { if (!ops.spin(m, v[0], v[1], v[2] as 0 | 1 | 2)) this.status('Select a profile (edges) to spin'); });
     this.selectMode = 'face'; this.emit('mode');
   }

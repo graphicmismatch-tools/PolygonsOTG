@@ -1,6 +1,6 @@
 import './styles.css';
 import { UI } from './ui/ui';
-import { closeMenus, h, installTooltips } from './ui/dom';
+import { closeMenus, h, installTooltips, toast } from './ui/dom';
 import { Capacitor } from '@capacitor/core';
 import { App as CapApp } from '@capacitor/app';
 import { Gestures } from './input';
@@ -55,7 +55,17 @@ function startApp() {
     return false;
   };
   (window as any).__onAndroidBack = onBack;
-  if (Capacitor.isNativePlatform()) CapApp.addListener('backButton', () => { if (!onBack()) CapApp.exitApp(); });
+  // a stray back press shouldn't close the app: ask for a second one, and save before leaving
+  let backAt = 0;
+  if (Capacitor.isNativePlatform()) CapApp.addListener('backButton', async () => {
+    if (onBack()) return;
+    if (Date.now() - backAt > 2000) { backAt = Date.now(); toast('Press back again to exit'); return; }
+    await ui.app.autosave().catch(() => {});
+    CapApp.exitApp();
+  });
+  // Android may kill a backgrounded app without warning: write the autosave as soon as we're hidden
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') ui.app.autosave().catch(() => {}); });
+  window.addEventListener('pagehide', () => { ui.app.autosave().catch(() => {}); });
 }
 
 // Offline support when served over http(s) (not inside the Android asset loader).
